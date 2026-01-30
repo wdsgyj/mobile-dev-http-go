@@ -97,11 +97,6 @@ func (c *Client) roundTrip(ctx context.Context, req *Request) (*Response, error)
 		pool: c.pool,
 		keep: keep,
 	}
-	resp, err = maybeDecodeResponse(resp, req.autoDecompress)
-	if err != nil {
-		_ = resp.Body.Close()
-		return nil, err
-	}
 	return resp, nil
 }
 

@@ -3,6 +3,7 @@ package okhttp
 import (
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,36 @@ import (
 )
 
 const defaultAcceptEncoding = "gzip, deflate, br"
+
+func (c *Client) compressionInterceptor() Interceptor {
+	return func(ctx context.Context, req *Request, next Next) (*Response, error) {
+		if req == nil {
+			return next(ctx, req)
+		}
+		if req.Header == nil {
+			req.Header = NewHeader()
+		}
+		if !req.autoDecompress {
+			if req.Header.Get("Accept-Encoding") == "" {
+				req.Header.Set("Accept-Encoding", defaultAcceptEncoding)
+				req.autoDecompress = true
+			}
+		}
+		resp, err := next(ctx, req)
+		if err != nil || resp == nil {
+			return resp, err
+		}
+		if !req.autoDecompress {
+			return resp, nil
+		}
+		decoded, derr := maybeDecodeResponse(resp, true)
+		if derr != nil {
+			_ = resp.Body.Close()
+			return nil, derr
+		}
+		return decoded, nil
+	}
+}
 
 func maybeDecodeResponse(resp *Response, auto bool) (*Response, error) {
 	if resp == nil || !auto {

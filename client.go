@@ -52,16 +52,11 @@ func (c *Client) Do(req *Request) (*Response, error) {
 	if req.Header.Get("User-Agent") == "" && c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
 	}
-	if req.Header.Get("Accept-Encoding") == "" {
-		req.Header.Set("Accept-Encoding", defaultAcceptEncoding)
-		req.autoDecompress = true
-	} else {
-		req.autoDecompress = false
-	}
 
-	interceptors := make([]Interceptor, 0, len(c.interceptors)+2)
+	interceptors := make([]Interceptor, 0, len(c.interceptors)+3)
 	interceptors = append(interceptors, c.interceptors...)
 	interceptors = append(interceptors, c.retryRedirectInterceptor())
+	interceptors = append(interceptors, c.compressionInterceptor())
 	if c.cache != nil {
 		interceptors = append(interceptors, cacheInterceptor(c.cache))
 	}
