@@ -16,6 +16,7 @@ type Options struct {
 	Interceptors []Interceptor
 	ProxyURL     string
 	EnableH2C    bool
+	Resolver     DNSResolver
 }
 
 type ConnPoolConfig struct {
@@ -89,5 +90,6 @@ func NewClient(opts Options) *Client {
 		proxyErr:     proxyErr,
 		h2pool:       newH2Pool(),
 		enableH2C:    opts.EnableH2C,
+		resolver:     opts.Resolver,
 	}
 }

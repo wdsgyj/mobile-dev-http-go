@@ -1,5 +1,47 @@
 # okhttp-go
 
+## 0.4 update
+
+Added a DNS customization API and wired it into the dialing path so you can control how hostnames are resolved before TCP connect. This works for both direct and proxy connections and keeps the
+net.Conn‑based stack intact.
+
+What changed
+
+- New resolver interface and helpers: dns.go
+- Client options/fields updated: options.go, client.go
+- Dial path now uses resolver when provided: transport.go
+- Added coverage for custom resolver: client_test.go
+
+How to use
+You can pass either a custom resolver implementation or a *net.Resolver (with its own Dial). Example:
+
+```golang
+r := &net.Resolver{
+  PreferGo: true,
+  Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+    // send DNS to a custom server, DoH, etc.
+    d := net.Dialer{}
+    return d.DialContext(ctx, "udp", "8.8.8.8:53")
+  },
+}
+
+client := okhttp.NewClient(okhttp.Options{
+  Resolver: r,
+})
+```
+
+Or a minimal resolver:
+
+```golang
+type staticResolver struct{ 
+  ip net.IP 
+}
+
+func (s staticResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+  return []net.IPAddr{{IP: s.ip}}, nil
+}
+```
+
 ## 0.3 update
 
 HTTP/2 is now a persistent, multiplexed connection (single h2 connection with concurrent streams), h2c prior‑knowledge is supported via Options.EnableH2C, and cache logic now honors Vary plus conditional

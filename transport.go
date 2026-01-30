@@ -105,7 +105,23 @@ func (c *Client) dialConn(ctx context.Context, addr string, useTLS bool, proxyUR
 		Timeout:   c.cfg.DialTimeout,
 		KeepAlive: c.cfg.KeepAlive,
 	}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	var conn net.Conn
+	var err error
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if c != nil && c.resolver != nil {
+		if r, ok := c.resolver.(*net.Resolver); ok && r != nil {
+			dialer.Resolver = r
+			conn, err = dialer.DialContext(ctx, "tcp", addr)
+		} else {
+			conn, err = dialWithResolver(ctx, dialer, c, host, port)
+		}
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -140,6 +156,32 @@ func newPooledConn(conn net.Conn, proto string) *pooledConn {
 	pc.br = bufio.NewReader(conn)
 	pc.bw = bufio.NewWriter(conn)
 	return pc
+}
+
+func dialWithResolver(ctx context.Context, dialer *net.Dialer, c *Client, host, port string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
+	if isIPLiteral(host) {
+		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	}
+	ips, err := c.lookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, ip := range ips {
+		addr := net.JoinHostPort(ip.IP.String(), port)
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("dns lookup returned no addresses")
+	}
+	return nil, lastErr
 }
 
 func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string) (net.Conn, string, error) {

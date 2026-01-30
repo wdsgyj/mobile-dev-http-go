@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -461,5 +462,46 @@ func TestH2C(t *testing.T) {
 	}
 	if !strings.HasPrefix(resp.Proto, "HTTP/2") {
 		t.Fatalf("proto: %s", resp.Proto)
+	}
+}
+
+type staticResolver struct {
+	ip net.IP
+}
+
+func (s staticResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return []net.IPAddr{{IP: s.ip}}, nil
+}
+
+func TestCustomResolver(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.Host))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatalf("split host: %v", err)
+	}
+	_ = host
+
+	client := NewClient(Options{Resolver: staticResolver{ip: net.ParseIP("127.0.0.1")}})
+	req, err := NewRequest("GET", "http://example.test:"+port, nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.HasPrefix(string(body), "example.test") {
+		t.Fatalf("host mismatch: %q", body)
 	}
 }

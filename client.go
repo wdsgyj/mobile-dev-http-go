@@ -22,6 +22,7 @@ type Client struct {
 	proxyErr     error
 	h2pool       *h2Pool
 	enableH2C    bool
+	resolver     DNSResolver
 }
 
 var ErrNilRequest = errors.New("nil request")
