@@ -1,5 +1,44 @@
 # okhttp-go
 
+## 0.5.2 update
+
+已完成：新增 zstd 支持，并为 Request 构造提供多种压缩格式的便捷 API（bytes 与流式 reader 两类）。
+
+新增 API
+
+- 通用：
+  - NewRequestCompressed(method, rawurl, encoding string, body []byte)
+  - NewRequestReaderCompressed(method, rawurl, encoding string, body io.Reader)
+- 便捷：
+  - NewRequestGzip / NewRequestDeflate / NewRequestBrotli / NewRequestZstd
+  - NewRequestReaderGzip / NewRequestReaderDeflate / NewRequestReaderBrotli / NewRequestReaderZstd
+
+新增/更新支持
+
+- 自动解压增加 zstd（Content-Encoding: zstd / x-zstd）
+- 默认 Accept-Encoding 变为 gzip, deflate, br, zstd
+
+测试
+
+- 增加 zstd 自动解压测试
+- 增加各类压缩请求（bytes + reader）验证
+- go test ./... 通过
+
+依赖
+
+- 新增 github.com/klauspost/compress/zstd
+
+## 0.5.1 update
+
+Moved auto‑decompression into an internal interceptor (as requested) and removed direct decode calls from the transport/h2 paths. Now the interceptor sets default Accept-Encoding when absent, marks the
+request for auto‑decode, and transparently decodes responses (gzip/deflate/br). Cached responses still pass through the interceptor.
+
+Key changes
+
+- Added compression interceptor: compression.go
+- Inserted interceptor into chain (after retry/redirect, before cache): client.go
+- Removed decode calls from transport/H2: transport.go, h2.go
+
 ## 0.5 update
 
 Added automatic handling of common HTTP compression formats (gzip/deflate/brotli) with transparent decoding when the client sets Accept-Encoding, plus tests and a new brotli dependency.

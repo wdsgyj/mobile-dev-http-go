@@ -10,9 +10,10 @@ import (
 	"strings"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
-const defaultAcceptEncoding = "gzip, deflate, br"
+const defaultAcceptEncoding = "gzip, deflate, br, zstd"
 
 func (c *Client) compressionInterceptor() Interceptor {
 	return func(ctx context.Context, req *Request, next Next) (*Response, error) {
@@ -136,6 +137,14 @@ func decodeBody(body io.ReadCloser, encs []string) (io.ReadCloser, error) {
 			closers = append(closers, zr)
 		case "br":
 			reader = brotli.NewReader(reader)
+		case "zstd", "x-zstd":
+			zr, err := zstd.NewReader(reader)
+			if err != nil {
+				closeAll(closers)
+				return nil, err
+			}
+			reader = zr
+			closers = append(closers, zstdCloser{zr})
 		case "identity":
 			// no-op
 		default:
@@ -150,4 +159,13 @@ func closeAll(closers []io.Closer) {
 	for _, c := range closers {
 		_ = c.Close()
 	}
+}
+
+type zstdCloser struct {
+	*zstd.Decoder
+}
+
+func (z zstdCloser) Close() error {
+	z.Decoder.Close()
+	return nil
 }

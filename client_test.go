@@ -17,7 +17,9 @@ import (
 	"testing"
 
 	"compress/gzip"
+	"compress/zlib"
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/net/http2"
 )
 
@@ -577,5 +579,127 @@ func TestAutoDecompressBrotli(t *testing.T) {
 	_ = resp.Body.Close()
 	if string(body) != "brdata" {
 		t.Fatalf("body: %q", body)
+	}
+}
+
+func TestAutoDecompressZstd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "zstd") {
+			t.Fatalf("missing zstd accept-encoding")
+		}
+		w.Header().Set("Content-Encoding", "zstd")
+		w.WriteHeader(http.StatusOK)
+		zw, err := zstd.NewWriter(w)
+		if err != nil {
+			t.Fatalf("zstd writer: %v", err)
+		}
+		_, _ = zw.Write([]byte("zstddata"))
+		_ = zw.Close()
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{})
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "zstddata" {
+		t.Fatalf("body: %q", body)
+	}
+}
+
+func TestRequestCompressionHelpers(t *testing.T) {
+	type tc struct {
+		name    string
+		enc     string
+		makeReq func(url string) (*Request, error)
+	}
+	cases := []tc{
+		{"gzip-bytes", "gzip", func(url string) (*Request, error) { return NewRequestGzip("POST", url, []byte("payload")) }},
+		{"deflate-bytes", "deflate", func(url string) (*Request, error) { return NewRequestDeflate("POST", url, []byte("payload")) }},
+		{"br-bytes", "br", func(url string) (*Request, error) { return NewRequestBrotli("POST", url, []byte("payload")) }},
+		{"zstd-bytes", "zstd", func(url string) (*Request, error) { return NewRequestZstd("POST", url, []byte("payload")) }},
+		{"gzip-reader", "gzip", func(url string) (*Request, error) {
+			return NewRequestReaderGzip("POST", url, strings.NewReader("payload"))
+		}},
+		{"deflate-reader", "deflate", func(url string) (*Request, error) {
+			return NewRequestReaderDeflate("POST", url, strings.NewReader("payload"))
+		}},
+		{"br-reader", "br", func(url string) (*Request, error) {
+			return NewRequestReaderBrotli("POST", url, strings.NewReader("payload"))
+		}},
+		{"zstd-reader", "zstd", func(url string) (*Request, error) {
+			return NewRequestReaderZstd("POST", url, strings.NewReader("payload"))
+		}},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Encoding") != tc.enc {
+					t.Fatalf("content-encoding: got %q want %q", r.Header.Get("Content-Encoding"), tc.enc)
+				}
+				decoded := decodeRequestBody(t, tc.enc, r.Body)
+				got = decoded
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			client := NewClient(Options{})
+			req, err := tc.makeReq(srv.URL)
+			if err != nil {
+				t.Fatalf("request: %v", err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("do: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if got != "payload" {
+				t.Fatalf("body: %q", got)
+			}
+		})
+	}
+}
+
+func decodeRequestBody(t *testing.T, enc string, body io.ReadCloser) string {
+	t.Helper()
+	defer body.Close()
+	switch enc {
+	case "gzip":
+		gr, err := gzip.NewReader(body)
+		if err != nil {
+			t.Fatalf("gzip reader: %v", err)
+		}
+		defer gr.Close()
+		b, _ := io.ReadAll(gr)
+		return string(b)
+	case "deflate":
+		zr, err := zlib.NewReader(body)
+		if err != nil {
+			t.Fatalf("deflate reader: %v", err)
+		}
+		defer zr.Close()
+		b, _ := io.ReadAll(zr)
+		return string(b)
+	case "br":
+		b, _ := io.ReadAll(brotli.NewReader(body))
+		return string(b)
+	case "zstd":
+		zr, err := zstd.NewReader(body)
+		if err != nil {
+			t.Fatalf("zstd reader: %v", err)
+		}
+		defer zr.Close()
+		b, _ := io.ReadAll(zr)
+		return string(b)
+	default:
+		b, _ := io.ReadAll(body)
+		return string(b)
 	}
 }
