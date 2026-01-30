@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"compress/gzip"
+	"github.com/andybalholm/brotli"
 	"golang.org/x/net/http2"
 )
 
@@ -522,5 +524,58 @@ func TestDefaultUserAgent(t *testing.T) {
 	_ = resp.Body.Close()
 	if got != "okhttp-go" {
 		t.Fatalf("user-agent: got %q want %q", got, "okhttp-go")
+	}
+}
+
+func TestAutoDecompressGzip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			t.Fatalf("missing gzip accept-encoding")
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		gw := gzip.NewWriter(w)
+		_, _ = gw.Write([]byte("hello"))
+		_ = gw.Close()
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{})
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "hello" {
+		t.Fatalf("body: %q", body)
+	}
+	if resp.HeaderGet("Content-Encoding") != "" {
+		t.Fatalf("content-encoding not stripped")
+	}
+}
+
+func TestAutoDecompressBrotli(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "br") {
+			t.Fatalf("missing br accept-encoding")
+		}
+		w.Header().Set("Content-Encoding", "br")
+		w.WriteHeader(http.StatusOK)
+		bw := brotli.NewWriter(w)
+		_, _ = bw.Write([]byte("brdata"))
+		_ = bw.Close()
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{})
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "brdata" {
+		t.Fatalf("body: %q", body)
 	}
 }

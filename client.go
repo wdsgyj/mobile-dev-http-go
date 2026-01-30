@@ -46,6 +46,18 @@ func (c *Client) Do(req *Request) (*Response, error) {
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
+	if req.Header == nil {
+		req.Header = NewHeader()
+	}
+	if req.Header.Get("User-Agent") == "" && c.userAgent != "" {
+		req.Header.Set("User-Agent", c.userAgent)
+	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", defaultAcceptEncoding)
+		req.autoDecompress = true
+	} else {
+		req.autoDecompress = false
+	}
 
 	interceptors := make([]Interceptor, 0, len(c.interceptors)+2)
 	interceptors = append(interceptors, c.interceptors...)

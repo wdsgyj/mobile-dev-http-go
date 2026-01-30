@@ -12,14 +12,15 @@ var ErrCannotReplayBody = errors.New("request body cannot be replayed")
 
 // Request represents an HTTP request.
 type Request struct {
-	Method        string
-	URL           *url.URL
-	Header        Header
-	Body          io.ReadCloser
-	GetBody       func() (io.ReadCloser, error)
-	ContentLength int64
-	Host          string
-	Context       context.Context
+	Method         string
+	URL            *url.URL
+	Header         Header
+	Body           io.ReadCloser
+	GetBody        func() (io.ReadCloser, error)
+	ContentLength  int64
+	Host           string
+	Context        context.Context
+	autoDecompress bool
 }
 
 func NewRequest(method, rawurl string, body []byte) (*Request, error) {

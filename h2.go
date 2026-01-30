@@ -152,6 +152,11 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 		resp.ContentLength = -1
 	}
 	resp.Body = &h2StreamBody{stream: st, client: c}
+	resp, err := maybeDecodeResponse(resp, req.autoDecompress)
+	if err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
 	return resp, nil
 }
 

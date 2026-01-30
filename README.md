@@ -1,5 +1,33 @@
 # okhttp-go
 
+## 0.5 update
+
+Added automatic handling of common HTTP compression formats (gzip/deflate/brotli) with transparent decoding when the client sets Accept-Encoding, plus tests and a new brotli dependency.
+
+What changed
+
+- Default Accept-Encoding is set to gzip, deflate, br when not provided; auto‑decompression is only applied in that case.
+- Response bodies are transparently decoded based on Content-Encoding, and headers (Content-Encoding, Content-Length, Transfer-Encoding) are stripped after decode.
+- Added brotli support via github.com/andybalholm/brotli.
+- Tests cover gzip and brotli auto‑decode.
+
+Key files
+
+- compression.go (new): decoding pipeline + default Accept‑Encoding
+- client.go: sets default Accept-Encoding / UA before interceptors
+- transport.go, h2.go: apply decode before returning response
+- client_test.go: gzip/brotli auto‑decode tests
+- go.mod, go.sum: brotli dependency
+
+Tests run
+
+- go test ./...
+
+Notes
+
+- If you set your own Accept-Encoding, auto‑decompression is disabled (raw body is returned).
+- To disable compression explicitly, set Accept-Encoding: identity on the request.
+
 ## 0.4.1 update
 
 Added default User‑Agent support and made it configurable.
