@@ -1,18 +1,25 @@
 package okhttp
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/url"
 )
 
+var ErrCannotReplayBody = errors.New("request body cannot be replayed")
+
+// Request represents an HTTP request.
 type Request struct {
-	Method  string
-	URL     *url.URL
-	Header  Header
-	Body    []byte
-	Host    string
-	Context context.Context
+	Method        string
+	URL           *url.URL
+	Header        Header
+	Body          io.ReadCloser
+	GetBody       func() (io.ReadCloser, error)
+	ContentLength int64
+	Host          string
+	Context       context.Context
 }
 
 func NewRequest(method, rawurl string, body []byte) (*Request, error) {
@@ -20,25 +27,44 @@ func NewRequest(method, rawurl string, body []byte) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Request{
-		Method:  method,
-		URL:     u,
-		Header:  NewHeader(),
-		Body:    body,
-		Context: context.Background(),
-	}, nil
+	req := &Request{
+		Method:        method,
+		URL:           u,
+		Header:        NewHeader(),
+		ContentLength: -1,
+		Context:       context.Background(),
+	}
+	if body != nil {
+		bcopy := append([]byte(nil), body...)
+		req.Body = io.NopCloser(bytes.NewReader(bcopy))
+		req.ContentLength = int64(len(bcopy))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bcopy)), nil
+		}
+	}
+	return req, nil
 }
 
 func NewRequestReader(method, rawurl string, body io.Reader) (*Request, error) {
-	var b []byte
+	u, err := url.Parse(rawurl)
+	if err != nil {
+		return nil, err
+	}
+	req := &Request{
+		Method:        method,
+		URL:           u,
+		Header:        NewHeader(),
+		ContentLength: -1,
+		Context:       context.Background(),
+	}
 	if body != nil {
-		var err error
-		b, err = io.ReadAll(body)
-		if err != nil {
-			return nil, err
+		if rc, ok := body.(io.ReadCloser); ok {
+			req.Body = rc
+		} else {
+			req.Body = io.NopCloser(body)
 		}
 	}
-	return NewRequest(method, rawurl, b)
+	return req, nil
 }
 
 func (r *Request) WithContext(ctx context.Context) *Request {
@@ -57,4 +83,24 @@ func (r *Request) Clone() *Request {
 	clone := *r
 	clone.Header = cloneHeader(r.Header)
 	return &clone
+}
+
+func (r *Request) Replay() (*Request, error) {
+	if r == nil {
+		return nil, ErrNilRequest
+	}
+	clone := r.Clone()
+	if r.Body == nil {
+		clone.Body = nil
+		return clone, nil
+	}
+	if r.GetBody == nil {
+		return nil, ErrCannotReplayBody
+	}
+	body, err := r.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	clone.Body = body
+	return clone, nil
 }

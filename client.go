@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
+	"net/url"
 	"time"
 )
 
@@ -16,6 +18,8 @@ type Client struct {
 	tlsConfig    *tls.Config
 	pool         *connPool
 	cfg          ConnPoolConfig
+	proxyURL     *url.URL
+	proxyErr     error
 }
 
 var ErrNilRequest = errors.New("nil request")
@@ -23,6 +27,9 @@ var ErrNilRequest = errors.New("nil request")
 func (c *Client) Do(req *Request) (*Response, error) {
 	if req == nil {
 		return nil, ErrNilRequest
+	}
+	if c.proxyErr != nil {
+		return nil, c.proxyErr
 	}
 	ctx := req.Context
 	if ctx == nil {
@@ -59,6 +66,17 @@ func (c *Client) Get(url string) (*Response, error) {
 
 func (c *Client) Post(url, contentType string, body []byte) (*Response, error) {
 	req, err := NewRequest("POST", url, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return c.Do(req)
+}
+
+func (c *Client) PostStream(url, contentType string, body io.Reader) (*Response, error) {
+	req, err := NewRequestReader("POST", url, body)
 	if err != nil {
 		return nil, err
 	}

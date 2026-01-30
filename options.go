@@ -2,6 +2,7 @@ package okhttp
 
 import (
 	"crypto/tls"
+	"net/url"
 	"time"
 )
 
@@ -13,6 +14,7 @@ type Options struct {
 	Retry        RetryConfig
 	Redirect     RedirectConfig
 	Interceptors []Interceptor
+	ProxyURL     string
 }
 
 type ConnPoolConfig struct {
@@ -68,6 +70,11 @@ func (o Options) withDefaults() Options {
 
 func NewClient(opts Options) *Client {
 	opts = opts.withDefaults()
+	var proxyURL *url.URL
+	var proxyErr error
+	if opts.ProxyURL != "" {
+		proxyURL, proxyErr = url.Parse(opts.ProxyURL)
+	}
 	return &Client{
 		interceptors: append([]Interceptor(nil), opts.Interceptors...),
 		retry:        opts.Retry,
@@ -77,5 +84,7 @@ func NewClient(opts Options) *Client {
 		tlsConfig:    opts.TLSConfig,
 		pool:         newConnPool(opts.ConnPool),
 		cfg:          opts.ConnPool,
+		proxyURL:     proxyURL,
+		proxyErr:     proxyErr,
 	}
 }

@@ -2,6 +2,7 @@ package okhttp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -22,37 +24,53 @@ func (c *Client) roundTrip(ctx context.Context, req *Request) (*Response, error)
 		return nil, errors.New("nil url")
 	}
 
-	addr, useTLS, hostHeader, err := requestAddress(req)
+	proxyURL, err := c.proxyFor(req)
 	if err != nil {
 		return nil, err
 	}
 
-	key := poolKey(useTLS, addr)
+	addr, useTLS, hostHeader, absoluteForm, err := requestAddress(req, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if req.Header == nil {
+		req.Header = NewHeader()
+	}
+	if proxyURL != nil && !useTLS {
+		if auth := proxyAuthorization(proxyURL); auth != "" && req.Header.Get("Proxy-Authorization") == "" {
+			req.Header.Set("Proxy-Authorization", auth)
+		}
+	}
+
+	key := poolKey(useTLS, addr, proxyURL)
 	pc := c.pool.get(key)
 	if pc == nil {
-		pc, err = c.dial(ctx, addr, useTLS)
+		pc, err = c.dial(ctx, addr, useTLS, proxyURL, req)
 		if err != nil {
 			return nil, err
 		}
 		pc.key = key
 	}
 
-	resp, keep, err := c.writeRead(ctx, pc, req, hostHeader)
+	if pc.proto == "h2" {
+		return c.roundTripH2(ctx, pc.conn, req)
+	}
+
+	resp, keep, err := c.writeRead(ctx, pc, req, hostHeader, absoluteForm)
 	if err != nil {
 		_ = pc.conn.Close()
 		return nil, err
 	}
-	if keep {
-		pc.br.Reset(pc.conn)
-		pc.bw.Reset(pc.conn)
-		c.pool.put(pc)
-	} else {
-		_ = pc.conn.Close()
+	resp.Body = &responseBody{
+		r:    resp.Body,
+		pc:   pc,
+		pool: c.pool,
+		keep: keep,
 	}
 	return resp, nil
 }
 
-func (c *Client) dial(ctx context.Context, addr string, useTLS bool) (*pooledConn, error) {
+func (c *Client) dial(ctx context.Context, addr string, useTLS bool, proxyURL *url.URL, req *Request) (*pooledConn, error) {
 	dialer := &net.Dialer{
 		Timeout:   c.cfg.DialTimeout,
 		KeepAlive: c.cfg.KeepAlive,
@@ -61,22 +79,34 @@ func (c *Client) dial(ctx context.Context, addr string, useTLS bool) (*pooledCon
 	if err != nil {
 		return nil, err
 	}
+
+	if proxyURL != nil && useTLS {
+		if err := connectProxy(ctx, conn, req, proxyURL); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+
+	proto := ""
 	if useTLS {
-		tlsConn, err := c.wrapTLS(ctx, conn, addr)
+		var tconn net.Conn
+		tconn, proto, err = c.wrapTLS(ctx, conn, addr)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
-		conn = tlsConn
+		conn = tconn
 	}
-	return &pooledConn{
-		conn: conn,
-		br:   bufio.NewReader(conn),
-		bw:   bufio.NewWriter(conn),
-	}, nil
+
+	pc := &pooledConn{conn: conn, proto: proto}
+	if proto != "h2" {
+		pc.br = bufio.NewReader(conn)
+		pc.bw = bufio.NewWriter(conn)
+	}
+	return pc, nil
 }
 
-func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, addr string) (net.Conn, error) {
+func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, addr string) (net.Conn, string, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
@@ -88,43 +118,53 @@ func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, addr string) (net.C
 	if cfg.ServerName == "" {
 		cfg.ServerName = host
 	}
+	if len(cfg.NextProtos) == 0 {
+		cfg.NextProtos = []string{"h2", "http/1.1"}
+	} else if !containsProto(cfg.NextProtos, "h2") {
+		cfg.NextProtos = append([]string{"h2", "http/1.1"}, cfg.NextProtos...)
+	}
 	tlsConn := tls.Client(conn, cfg)
 	deadline := deadlineFromContext(ctx, c.cfg.TLSHandshakeTimeout)
 	if !deadline.IsZero() {
 		_ = tlsConn.SetDeadline(deadline)
 	}
 	if err := tlsConn.Handshake(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
-	return tlsConn, nil
+	state := tlsConn.ConnectionState()
+	return tlsConn, state.NegotiatedProtocol, nil
 }
 
-func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, hostHeader string) (*Response, bool, error) {
+func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, hostHeader string, absoluteForm bool) (*Response, bool, error) {
 	deadline := deadlineFromContext(ctx, c.timeout)
 	if !deadline.IsZero() {
 		_ = pc.conn.SetDeadline(deadline)
 	}
 
-	if err := writeRequest(pc.bw, req, hostHeader); err != nil {
+	if err := writeRequest(pc.bw, req, hostHeader, absoluteForm); err != nil {
 		return nil, false, err
 	}
 	if err := pc.bw.Flush(); err != nil {
 		return nil, false, err
 	}
 
-	resp, keep, err := readResponse(pc.br, req)
+	resp, keep, bodyReader, err := readResponse(pc.br, req)
 	if err != nil {
 		return nil, false, err
 	}
+	resp.Body = bodyReader
 	_ = pc.conn.SetDeadline(time.Time{})
 	return resp, keep, nil
 }
 
-func writeRequest(w *bufio.Writer, req *Request, hostHeader string) error {
+func writeRequest(w *bufio.Writer, req *Request, hostHeader string, absoluteForm bool) error {
 	path := req.URL.RequestURI()
 	if path == "" {
 		path = "/"
+	}
+	if absoluteForm {
+		path = req.URL.String()
 	}
 	if _, err := fmt.Fprintf(w, "%s %s HTTP/1.1\r\n", req.Method, path); err != nil {
 		return err
@@ -139,9 +179,13 @@ func writeRequest(w *bufio.Writer, req *Request, hostHeader string) error {
 			req.Header.Set("Host", hostHeader)
 		}
 	}
-	if len(req.Body) > 0 {
-		if req.Header.Get("Content-Length") == "" {
-			req.Header.Set("Content-Length", strconv.Itoa(len(req.Body)))
+	if req.Body != nil {
+		if req.ContentLength >= 0 {
+			if req.Header.Get("Content-Length") == "" {
+				req.Header.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
+			}
+		} else {
+			req.Header.Set("Transfer-Encoding", "chunked")
 		}
 	}
 	if req.Header.Get("Connection") == "" {
@@ -157,27 +201,55 @@ func writeRequest(w *bufio.Writer, req *Request, hostHeader string) error {
 	if _, err := w.WriteString("\r\n"); err != nil {
 		return err
 	}
-	if len(req.Body) > 0 {
-		if _, err := w.Write(req.Body); err != nil {
+	if req.Body != nil {
+		defer func() {
+			_ = req.Body.Close()
+		}()
+		if req.ContentLength >= 0 {
+			_, err := io.CopyN(w, req.Body, req.ContentLength)
+			return err
+		}
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := req.Body.Read(buf)
+			if n > 0 {
+				if _, werr := fmt.Fprintf(w, "%x\r\n", n); werr != nil {
+					return werr
+				}
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return werr
+				}
+				if _, werr := w.WriteString("\r\n"); werr != nil {
+					return werr
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := w.WriteString("0\r\n\r\n"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func readResponse(r *bufio.Reader, req *Request) (*Response, bool, error) {
+func readResponse(r *bufio.Reader, req *Request) (*Response, bool, io.ReadCloser, error) {
 	tp := textproto.NewReader(r)
 	statusLine, err := tp.ReadLine()
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	proto, code, statusText, err := parseStatusLine(statusLine)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	mh, err := tp.ReadMIMEHeader()
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	headers := make(Header, len(mh))
 	for k, v := range mh {
@@ -186,20 +258,20 @@ func readResponse(r *bufio.Reader, req *Request) (*Response, bool, error) {
 		headers[canonicalHeaderKey(k)] = vv
 	}
 
-	body, keep, err := readResponseBody(r, req, headers, proto, code)
+	bodyReader, keep, contentLen, err := readResponseBody(r, req, headers, proto, code)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 
 	resp := &Response{
-		StatusCode: code,
-		Status:     strings.TrimSpace(fmt.Sprintf("%d %s", code, statusText)),
-		Proto:      proto,
-		Header:     headers,
-		Body:       body,
-		Request:    req,
+		StatusCode:    code,
+		Status:        strings.TrimSpace(fmt.Sprintf("%d %s", code, statusText)),
+		Proto:         proto,
+		Header:        headers,
+		ContentLength: contentLen,
+		Request:       req,
 	}
-	return resp, keep, nil
+	return resp, keep, bodyReader, nil
 }
 
 func parseStatusLine(line string) (string, int, string, error) {
@@ -219,25 +291,23 @@ func parseStatusLine(line string) (string, int, string, error) {
 	return proto, code, statusText, nil
 }
 
-func readResponseBody(r *bufio.Reader, req *Request, headers Header, proto string, code int) ([]byte, bool, error) {
+func readResponseBody(r *bufio.Reader, req *Request, headers Header, proto string, code int) (io.ReadCloser, bool, int64, error) {
 	if shouldHaveNoBody(req, code) {
-		return nil, canKeepAlive(headers, proto, true), nil
+		return io.NopCloser(bytes.NewReader(nil)), canKeepAlive(headers, proto, true), 0, nil
 	}
 	if isChunked(headers) {
-		b, err := readChunked(r)
-		return b, canKeepAlive(headers, proto, true), err
+		cr := &chunkedReader{r: r}
+		return io.NopCloser(cr), canKeepAlive(headers, proto, true), -1, nil
 	}
 	if cl := headers.Get("Content-Length"); cl != "" {
 		n, err := strconv.ParseInt(strings.TrimSpace(cl), 10, 64)
 		if err != nil || n < 0 {
-			return nil, false, errors.New("invalid content-length")
+			return nil, false, 0, errors.New("invalid content-length")
 		}
-		b := make([]byte, n)
-		_, err = io.ReadFull(r, b)
-		return b, canKeepAlive(headers, proto, true), err
+		lr := &io.LimitedReader{R: r, N: n}
+		return io.NopCloser(lr), canKeepAlive(headers, proto, true), n, nil
 	}
-	b, err := io.ReadAll(r)
-	return b, false, err
+	return io.NopCloser(r), false, -1, nil
 }
 
 func shouldHaveNoBody(req *Request, code int) bool {
@@ -260,42 +330,65 @@ func isChunked(headers Header) bool {
 	return strings.Contains(te, "chunked")
 }
 
-func readChunked(r *bufio.Reader) ([]byte, error) {
-	tp := textproto.NewReader(r)
-	var out []byte
-	for {
-		line, err := tp.ReadLine()
+type chunkedReader struct {
+	r        *bufio.Reader
+	remain   int64
+	finished bool
+}
+
+func (c *chunkedReader) Read(p []byte) (int, error) {
+	if c.finished {
+		return 0, io.EOF
+	}
+	if c.remain == 0 {
+		size, err := c.readChunkSize()
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
-		line = strings.TrimSpace(line)
-		if i := strings.IndexByte(line, ';'); i >= 0 {
-			line = line[:i]
+		if size == 0 {
+			c.finished = true
+			return 0, io.EOF
 		}
-		if line == "" {
-			continue
+		c.remain = size
+	}
+	if int64(len(p)) > c.remain {
+		p = p[:c.remain]
+	}
+	n, err := io.ReadFull(c.r, p)
+	c.remain -= int64(n)
+	if err != nil {
+		return n, err
+	}
+	if c.remain == 0 {
+		if _, err := c.r.ReadByte(); err != nil {
+			return n, err
 		}
-		sz, err := strconv.ParseInt(line, 16, 64)
-		if err != nil {
-			return nil, err
-		}
-		if sz == 0 {
-			_, _ = tp.ReadMIMEHeader()
-			break
-		}
-		buf := make([]byte, sz)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, err
-		}
-		out = append(out, buf...)
-		if _, err := r.ReadByte(); err != nil {
-			return nil, err
-		}
-		if _, err := r.ReadByte(); err != nil {
-			return nil, err
+		if _, err := c.r.ReadByte(); err != nil {
+			return n, err
 		}
 	}
-	return out, nil
+	return n, nil
+}
+
+func (c *chunkedReader) readChunkSize() (int64, error) {
+	line, err := c.r.ReadString('\n')
+	if err != nil {
+		return 0, err
+	}
+	line = strings.TrimSpace(line)
+	if i := strings.IndexByte(line, ';'); i >= 0 {
+		line = line[:i]
+	}
+	sz, err := strconv.ParseInt(line, 16, 64)
+	if err != nil {
+		return 0, err
+	}
+	if sz == 0 {
+		// consume trailer headers
+		tp := textproto.NewReader(c.r)
+		_, _ = tp.ReadMIMEHeader()
+	}
+	return sz, nil
 }
 
 func canKeepAlive(headers Header, proto string, bodyRead bool) bool {
@@ -312,9 +405,9 @@ func canKeepAlive(headers Header, proto string, bodyRead bool) bool {
 	return true
 }
 
-func requestAddress(req *Request) (addr string, useTLS bool, hostHeader string, err error) {
+func requestAddress(req *Request, proxyURL *url.URL) (addr string, useTLS bool, hostHeader string, absoluteForm bool, err error) {
 	if req.URL == nil {
-		return "", false, "", errors.New("nil url")
+		return "", false, "", false, errors.New("nil url")
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
 	switch scheme {
@@ -323,11 +416,11 @@ func requestAddress(req *Request) (addr string, useTLS bool, hostHeader string, 
 	case "https":
 		useTLS = true
 	default:
-		return "", false, "", fmt.Errorf("unsupported scheme: %s", scheme)
+		return "", false, "", false, fmt.Errorf("unsupported scheme: %s", scheme)
 	}
 	host := req.URL.Host
 	if host == "" {
-		return "", false, "", errors.New("missing host")
+		return "", false, "", false, errors.New("missing host")
 	}
 	port := ""
 	if h, p, e := net.SplitHostPort(host); e == nil {
@@ -341,19 +434,39 @@ func requestAddress(req *Request) (addr string, useTLS bool, hostHeader string, 
 			port = "80"
 		}
 	}
-	addr = net.JoinHostPort(host, port)
+
+	if proxyURL != nil {
+		proxyHost := proxyURL.Host
+		if proxyHost == "" {
+			return "", false, "", false, errors.New("proxy missing host")
+		}
+		if !strings.Contains(proxyHost, ":") {
+			proxyHost = net.JoinHostPort(proxyHost, "80")
+		}
+		addr = proxyHost
+		if !useTLS {
+			absoluteForm = true
+		}
+	} else {
+		addr = net.JoinHostPort(host, port)
+	}
+
 	hostHeader = req.URL.Host
 	if req.Host != "" {
 		hostHeader = req.Host
 	}
-	return addr, useTLS, hostHeader, nil
+	return addr, useTLS, hostHeader, absoluteForm, nil
 }
 
-func poolKey(useTLS bool, addr string) string {
+func poolKey(useTLS bool, addr string, proxyURL *url.URL) string {
+	prefix := "tcp://"
 	if useTLS {
-		return "tls://" + addr
+		prefix = "tls://"
 	}
-	return "tcp://" + addr
+	if proxyURL != nil {
+		return "proxy://" + proxyURL.Host + "|" + prefix + addr
+	}
+	return prefix + addr
 }
 
 func deadlineFromContext(ctx context.Context, fallback time.Duration) time.Time {
@@ -370,4 +483,13 @@ func deadlineFromContext(ctx context.Context, fallback time.Duration) time.Time 
 		return time.Time{}
 	}
 	return time.Now().Add(fallback)
+}
+
+func containsProto(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
 }

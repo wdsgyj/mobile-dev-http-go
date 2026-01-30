@@ -3,8 +3,10 @@ package okhttp
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ func TestInterceptorOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("status: %d", resp.StatusCode)
 	}
@@ -65,11 +68,13 @@ func TestRetryOnStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("status: got %d want %d", resp.StatusCode, http.StatusOK)
 	}
-	if string(resp.Body) != "ok" {
-		t.Fatalf("body: %q", resp.Body)
+	if string(body) != "ok" {
+		t.Fatalf("body: %q", body)
 	}
 	if got := atomic.LoadInt32(&hits); got != 2 {
 		t.Fatalf("hits: got %d want 2", got)
@@ -97,6 +102,7 @@ func TestRedirectPostToGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("status: %d", resp.StatusCode)
 	}
@@ -110,6 +116,7 @@ func TestCacheHit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("ETag", "v1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("cached"))
 	}))
@@ -122,16 +129,96 @@ func TestCacheHit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first get: %v", err)
 	}
-	if string(resp1.Body) != "cached" {
-		t.Fatalf("first body: %q", resp1.Body)
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if string(body1) != "cached" {
+		t.Fatalf("first body: %q", body1)
 	}
 
 	resp2, err := client.Get(srv.URL)
 	if err != nil {
 		t.Fatalf("second get: %v", err)
 	}
-	if string(resp2.Body) != "cached" {
-		t.Fatalf("cache body: %q", resp2.Body)
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "cached" {
+		t.Fatalf("cache body: %q", body2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("hits: got %d want 1", got)
+	}
+}
+
+func TestCacheRevalidateETag(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == "v1" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Cache-Control", "max-age=0")
+		w.Header().Set("ETag", "v1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("etag"))
+	}))
+	defer srv.Close()
+
+	cache := NewMemoryCache(10)
+	client := NewClient(Options{Cache: cache})
+
+	resp1, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+
+	resp2, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("second get: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "etag" {
+		t.Fatalf("revalidated body: %q", body2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("hits: got %d want 1", got)
+	}
+}
+
+func TestDiskCache(t *testing.T) {
+	dir := t.TempDir()
+	cache, err := NewDiskCache(filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatalf("disk cache: %v", err)
+	}
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("disk"))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{Cache: cache})
+	resp1, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+
+	resp2, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("second get: %v", err)
+	}
+	body, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body) != "disk" {
+		t.Fatalf("disk body: %q", body)
 	}
 	if got := atomic.LoadInt32(&hits); got != 1 {
 		t.Fatalf("hits: got %d want 1", got)
@@ -152,8 +239,10 @@ func TestTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tls get: %v", err)
 	}
-	if string(resp.Body) != "secure" {
-		t.Fatalf("body: %q", resp.Body)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "secure" {
+		t.Fatalf("body: %q", body)
 	}
 }
 
@@ -170,8 +259,10 @@ func TestChunked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if string(resp.Body) != "chunked-body" {
-		t.Fatalf("body: %q", resp.Body)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "chunked-body" {
+		t.Fatalf("body: %q", body)
 	}
 }
 
@@ -209,5 +300,31 @@ func TestRedirectDropsAuthOnCrossHost(t *testing.T) {
 	_, _ = client.Do(req)
 	if strings.TrimSpace(sawAuth) != "" {
 		t.Fatalf("auth header should be dropped")
+	}
+}
+
+func TestHTTP2(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("h2"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := NewClient(Options{
+		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+	})
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("h2 get: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "h2" {
+		t.Fatalf("body: %q", body)
+	}
+	if !strings.HasPrefix(resp.Proto, "HTTP/2") {
+		t.Fatalf("proto: %s", resp.Proto)
 	}
 }

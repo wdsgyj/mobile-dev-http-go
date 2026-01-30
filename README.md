@@ -1,93 +1,75 @@
 # okhttp-go
 
+## 0.2 update
 
+remind：核心传输仍然只用 net.Conn（没有用 net/http/http.Client），新增 HTTP/2、代理、流式 body、磁盘缓存 + ETag/If-Modified-Since 语义。并把 API 调整为更 Go‑style 的流式读写。
 
-## Getting started
+关键变更
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+- HTTP/2：新增 h2.go，基于 golang.org/x/net/http2 + hpack，TLS + ALPN 协商到 h2 时走 HTTP/2
+- 代理：Options.ProxyURL，支持 HTTP 代理与 HTTPS CONNECT
+- 流式 body：Request.Body / Response.Body 全部为 io.ReadCloser
+- 磁盘缓存：DiskCache（NewDiskCache(dir)），支持 ETag/If‑Modified‑Since 复用与 304
+- 缓存语义：Cache-Control: max-age / no-store / no-cache + Expires，GET 条件请求
+- 连接池：HTTP/1.1 keep‑alive + LRU 逻辑延续
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+文件位置
 
-## Add your files
+- 传输与 HTTP/2：transport.go, h2.go, response_body.go, proxy.go
+- 请求/响应/配置：request.go, response.go, options.go, client.go
+- 缓存：cache.go（含 DiskCache + ETag/If‑Modified‑Since）
+- 示例/测试：examples/baidu/main.go, client_test.go
+- 依赖更新：go.mod, go.sum
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
+使用示例
 
-```
-cd existing_repo
-git remote add origin https://gitlab.codeffect.top/guangongbo/okhttp-go.git
-git branch -M main
-git push -uf origin main
-```
+- 代理
 
-## Integrate with your tools
+client := okhttp.NewClient(okhttp.Options{
+ProxyURL: "http://user:pass@127.0.0.1:8080",
+})
 
-- [ ] [Set up project integrations](https://gitlab.codeffect.top/guangongbo/okhttp-go/-/settings/integrations)
+- 磁盘缓存
 
-## Collaborate with your team
+cache, _ := okhttp.NewDiskCache("cache-dir")
+client := okhttp.NewClient(okhttp.Options{Cache: cache})
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+- 流式 body（请求/响应）
 
-## Test and Deploy
+req, _ := okhttp.NewRequestReader("POST", url, reader)
+resp, _ := client.Do(req)
+defer resp.Body.Close()
+data, _ := io.ReadAll(resp.Body)
 
-Use the built-in continuous integration in GitLab.
+测试与示例
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+go test ./...
+go run ./examples/baidu
 
-***
+小结 / 限制说明
 
-# Editing this README
+- HTTP/2 目前是「单请求/单连接」模式（未做多路复用与 server push）
+- HTTP/2 仅 TLS+ALPN；不支持 h2c
+- 缓存目前只对 GET 生效，未实现 Vary
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## 0.1 update
 
-## Suggestions for a good README
+纯 net.Conn（TCP Socket）实现，核心库代码不再使用 net/http。实现了拦截器链、重试/重定向、连接池、内存缓存、TLS；example 用 https://www.baidu.com，测试可跑通。
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+实现说明
 
-## Name
-Choose a self-explaining name for your project.
+- 纯 Socket 传输与解析：transport.go 使用 net.Conn + bufio + textproto 完成 HTTP/1.1 请求/响应处理
+- 连接池与 keep-alive：connpool.go
+- 请求/响应与 Header 定义：request.go, response.go, header.go
+- 重试/重定向：retry_redirect.go
+- 缓存：cache.go
+- 客户端入口：client.go, options.go
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+路径与改动点
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+- 新核心实现文件：transport.go, connpool.go, request.go, response.go, header.go
+- 入口与配置：client.go, options.go
+- 逻辑拦截器/缓存：retry_redirect.go, cache.go
+- 示例：examples/baidu/main.go
+- 测试：client_test.go
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.

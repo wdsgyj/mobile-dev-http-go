@@ -13,6 +13,7 @@ type pooledConn struct {
 	bw       *bufio.Writer
 	key      string
 	lastUsed time.Time
+	proto    string
 }
 
 type connPool struct {

@@ -1,12 +1,16 @@
 package okhttp
 
+import "io"
+
+// Response represents an HTTP response.
 type Response struct {
-	StatusCode int
-	Status     string
-	Proto      string
-	Header     Header
-	Body       []byte
-	Request    *Request
+	StatusCode    int
+	Status        string
+	Proto         string
+	Header        Header
+	Body          io.ReadCloser
+	ContentLength int64
+	Request       *Request
 }
 
 func (r *Response) HeaderValues(key string) []string {

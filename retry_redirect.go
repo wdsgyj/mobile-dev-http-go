@@ -103,9 +103,13 @@ func (c *Client) retryRedirectInterceptor() Interceptor {
 				if c.retry.Disable || attempts >= c.retry.MaxRetries || !c.retry.RetryOnError(err) || !isRetryableMethod(curReq.Method, c.retry.RetryMethods) {
 					return nil, err
 				}
+				replay, rerr := curReq.Replay()
+				if rerr != nil {
+					return nil, err
+				}
 				attempts++
 				sleepWithContext(ctx, c.retry.Backoff(attempts-1))
-				curReq = curReq.Clone()
+				curReq = replay
 				continue
 			}
 
@@ -133,9 +137,13 @@ func (c *Client) retryRedirectInterceptor() Interceptor {
 			}
 
 			if !c.retry.Disable && attempts < c.retry.MaxRetries && c.retry.RetryOnStatus(resp.StatusCode) && isRetryableMethod(curReq.Method, c.retry.RetryMethods) {
+				replay, rerr := curReq.Replay()
+				if rerr != nil {
+					return resp, nil
+				}
 				attempts++
 				sleepWithContext(ctx, c.retry.Backoff(attempts-1))
-				curReq = curReq.Clone()
+				curReq = replay
 				continue
 			}
 
@@ -165,13 +173,18 @@ func makeRedirectRequest(prev *Request, resp *Response, location string) (*Reque
 		return nil, err
 	}
 	newURL := prev.URL.ResolveReference(locURL)
-	newReq := prev.Clone()
+	newReq, err := prev.Replay()
+	if err != nil {
+		return nil, err
+	}
 	newReq.URL = newURL
 
 	changeToGet := resp.StatusCode == 303 || ((resp.StatusCode == 301 || resp.StatusCode == 302) && !isGetOrHead(prev.Method))
 	if changeToGet {
 		newReq.Method = "GET"
 		newReq.Body = nil
+		newReq.GetBody = nil
+		newReq.ContentLength = 0
 		newReq.Header.Del("Content-Length")
 		newReq.Header.Del("Content-Type")
 	}
