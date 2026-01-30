@@ -17,6 +17,7 @@ type Options struct {
 	ProxyURL     string
 	EnableH2C    bool
 	Resolver     DNSResolver
+	UserAgent    string
 }
 
 type ConnPoolConfig struct {
@@ -64,6 +65,9 @@ func (o Options) withDefaults() Options {
 	if out.Timeout == 0 {
 		out.Timeout = 30 * time.Second
 	}
+	if out.UserAgent == "" {
+		out.UserAgent = "okhttp-go"
+	}
 	out.ConnPool = out.ConnPool.withDefaults()
 	out.Retry = out.Retry.withDefaults()
 	out.Redirect = out.Redirect.withDefaults()
@@ -91,5 +95,6 @@ func NewClient(opts Options) *Client {
 		h2pool:       newH2Pool(),
 		enableH2C:    opts.EnableH2C,
 		resolver:     opts.Resolver,
+		userAgent:    opts.UserAgent,
 	}
 }

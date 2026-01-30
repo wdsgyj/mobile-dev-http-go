@@ -36,6 +36,9 @@ func (c *Client) roundTrip(ctx context.Context, req *Request) (*Response, error)
 	if req.Header == nil {
 		req.Header = NewHeader()
 	}
+	if req.Header.Get("User-Agent") == "" && c.userAgent != "" {
+		req.Header.Set("User-Agent", c.userAgent)
+	}
 	if proxyURL != nil && !useTLS {
 		if auth := proxyAuthorization(proxyURL); auth != "" && req.Header.Get("Proxy-Authorization") == "" {
 			req.Header.Set("Proxy-Authorization", auth)

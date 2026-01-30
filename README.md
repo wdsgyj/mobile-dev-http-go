@@ -1,5 +1,30 @@
 # okhttp-go
 
+## 0.4.1 update
+
+Added default User‑Agent support and made it configurable.
+
+What changed
+
+- Default UA is now applied automatically when the request doesn’t set one.
+- New option: Options.UserAgent (defaults to "okhttp-go").
+- Test added: TestDefaultUserAgent.
+
+Key edits
+
+- options.go adds UserAgent defaulting to "okhttp-go"
+- client.go stores userAgent
+- transport.go injects UA if absent
+- client_test.go validates default UA
+
+Usage
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  UserAgent: "myapp/1.2.3",
+})
+```
+
 ## 0.4 update
 
 Added a DNS customization API and wired it into the dialing path so you can control how hostnames are resolved before TCP connect. This works for both direct and proxy connections and keeps the

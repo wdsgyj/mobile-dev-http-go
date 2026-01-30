@@ -505,3 +505,22 @@ func TestCustomResolver(t *testing.T) {
 		t.Fatalf("host mismatch: %q", body)
 	}
 }
+
+func TestDefaultUserAgent(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := NewClient(Options{})
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got != "okhttp-go" {
+		t.Fatalf("user-agent: got %q want %q", got, "okhttp-go")
+	}
+}

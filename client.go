@@ -23,6 +23,7 @@ type Client struct {
 	h2pool       *h2Pool
 	enableH2C    bool
 	resolver     DNSResolver
+	userAgent    string
 }
 
 var ErrNilRequest = errors.New("nil request")
