@@ -1,5 +1,50 @@
 # okhttp-go
 
+## 0.6 update
+
+已新增 EventListener 监控接口，并在 DNS、TCP、TLS、请求/响应头与 body 的关键点进行回调，设计风格参考 OkHttp 的 EventListener。
+
+新增 API
+
+- EventListener 接口：全链路事件回调
+- EventListenerFactory：按请求生成监听器
+- Options.EventListenerFactory：配置入口
+- 默认 NopEventListener
+
+触发点覆盖
+
+- DNS：DnsStart/DnsEnd
+- TCP 连接：ConnectStart/ConnectEnd
+- TLS 握手：SecureConnectStart/SecureConnectEnd
+- 请求：RequestHeadersStart/End、RequestBodyStart/End
+- 响应：ResponseHeadersStart/End、ResponseBodyStart/End
+- 调用：CallStart/CallEnd/CallFailed
+
+实现位置
+
+- 接口与默认实现：event_listener.go
+- 事件 body 包装器：event_body.go
+- 钩子调用：client.go, dns.go, transport.go, h2.go
+
+用法示例
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  EventListenerFactory: func(req *okhttp.Request) okhttp.EventListener {
+    return myListener{}
+  },
+})
+```
+
+测试
+
+- go test ./...
+
+说明
+
+- 事件与网络真实流程绑定：缓存命中不会触发 DNS/连接/请求发送等网络事件（与 OkHttp 类似）。
+- HTTP/2 与 h2c 同样可触发请求/响应相关事件。
+
 ## 0.5.2 update
 
 已完成：新增 zstd 支持，并为 Request 构造提供多种压缩格式的便捷 API（bytes 与流式 reader 两类）。

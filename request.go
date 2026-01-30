@@ -21,6 +21,7 @@ type Request struct {
 	Host           string
 	Context        context.Context
 	autoDecompress bool
+	eventListener  EventListener
 }
 
 func NewRequest(method, rawurl string, body []byte) (*Request, error) {

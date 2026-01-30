@@ -111,20 +111,27 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 	if req == nil {
 		return nil, ErrNilRequest
 	}
+	listener := listenerFrom(req)
 	st := c.newStream()
 
 	endStream := req.Body == nil
+	listener.RequestHeadersStart(req)
 	if err := c.writeHeaders(req, st.id, endStream); err != nil {
 		c.removeStream(st.id)
 		return nil, err
 	}
+	listener.RequestHeadersEnd(req)
 	if req.Body != nil {
-		if err := c.writeBody(req.Body, st.id); err != nil {
+		listener.RequestBodyStart(req)
+		written, err := c.writeBody(req.Body, st.id)
+		listener.RequestBodyEnd(req, written, err)
+		if err != nil {
 			c.removeStream(st.id)
 			return nil, err
 		}
 	}
 
+	listener.ResponseHeadersStart(req)
 	select {
 	case <-st.headerCh:
 		if st.headerErr != nil {
@@ -144,6 +151,7 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 		Header:     st.headers,
 		Request:    req,
 	}
+	listener.ResponseHeadersEnd(req, resp)
 	if cl := resp.HeaderGet("Content-Length"); cl != "" {
 		if n, err := strconv.ParseInt(strings.TrimSpace(cl), 10, 64); err == nil {
 			resp.ContentLength = n
@@ -151,7 +159,7 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 	} else {
 		resp.ContentLength = -1
 	}
-	resp.Body = &h2StreamBody{stream: st, client: c}
+	resp.Body = newEventBody(&h2StreamBody{stream: st, client: c}, req, listener)
 	return resp, nil
 }
 
@@ -230,29 +238,31 @@ func (c *h2Client) writeHeaders(req *Request, streamID uint32, endStream bool) e
 	return err
 }
 
-func (c *h2Client) writeBody(body io.ReadCloser, streamID uint32) error {
+func (c *h2Client) writeBody(body io.ReadCloser, streamID uint32) (int64, error) {
 	defer func() {
 		_ = body.Close()
 	}()
 	buf := make([]byte, 16*1024)
+	var written int64
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
+			written += int64(n)
 			c.writeMu.Lock()
 			werr := c.fr.WriteData(streamID, false, buf[:n])
 			c.writeMu.Unlock()
 			if werr != nil {
-				return werr
+				return written, werr
 			}
 		}
 		if err == io.EOF {
 			c.writeMu.Lock()
 			werr := c.fr.WriteData(streamID, true, nil)
 			c.writeMu.Unlock()
-			return werr
+			return written, werr
 		}
 		if err != nil {
-			return err
+			return written, err
 		}
 	}
 }

@@ -11,11 +11,18 @@ type DNSResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
-func (c *Client) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+func (c *Client) lookupIPAddr(ctx context.Context, req *Request, host string) ([]net.IPAddr, error) {
+	listener := listenerFrom(req)
+	listener.DnsStart(req, host)
+	var addrs []net.IPAddr
+	var err error
 	if c != nil && c.resolver != nil {
-		return c.resolver.LookupIPAddr(ctx, host)
+		addrs, err = c.resolver.LookupIPAddr(ctx, host)
+	} else {
+		addrs, err = net.DefaultResolver.LookupIPAddr(ctx, host)
 	}
-	return net.DefaultResolver.LookupIPAddr(ctx, host)
+	listener.DnsEnd(req, host, addrs, err)
+	return addrs, err
 }
 
 func isIPLiteral(host string) bool {

@@ -7,17 +7,18 @@ import (
 )
 
 type Options struct {
-	Timeout      time.Duration
-	TLSConfig    *tls.Config
-	ConnPool     ConnPoolConfig
-	Cache        Cache
-	Retry        RetryConfig
-	Redirect     RedirectConfig
-	Interceptors []Interceptor
-	ProxyURL     string
-	EnableH2C    bool
-	Resolver     DNSResolver
-	UserAgent    string
+	Timeout              time.Duration
+	TLSConfig            *tls.Config
+	ConnPool             ConnPoolConfig
+	Cache                Cache
+	Retry                RetryConfig
+	Redirect             RedirectConfig
+	Interceptors         []Interceptor
+	ProxyURL             string
+	EnableH2C            bool
+	Resolver             DNSResolver
+	UserAgent            string
+	EventListenerFactory EventListenerFactory
 }
 
 type ConnPoolConfig struct {
@@ -82,19 +83,20 @@ func NewClient(opts Options) *Client {
 		proxyURL, proxyErr = url.Parse(opts.ProxyURL)
 	}
 	return &Client{
-		interceptors: append([]Interceptor(nil), opts.Interceptors...),
-		retry:        opts.Retry,
-		redirect:     opts.Redirect,
-		cache:        opts.Cache,
-		timeout:      opts.Timeout,
-		tlsConfig:    opts.TLSConfig,
-		pool:         newConnPool(opts.ConnPool),
-		cfg:          opts.ConnPool,
-		proxyURL:     proxyURL,
-		proxyErr:     proxyErr,
-		h2pool:       newH2Pool(),
-		enableH2C:    opts.EnableH2C,
-		resolver:     opts.Resolver,
-		userAgent:    opts.UserAgent,
+		interceptors:         append([]Interceptor(nil), opts.Interceptors...),
+		retry:                opts.Retry,
+		redirect:             opts.Redirect,
+		cache:                opts.Cache,
+		timeout:              opts.Timeout,
+		tlsConfig:            opts.TLSConfig,
+		pool:                 newConnPool(opts.ConnPool),
+		cfg:                  opts.ConnPool,
+		proxyURL:             proxyURL,
+		proxyErr:             proxyErr,
+		h2pool:               newH2Pool(),
+		enableH2C:            opts.EnableH2C,
+		resolver:             opts.Resolver,
+		userAgent:            opts.UserAgent,
+		eventListenerFactory: opts.EventListenerFactory,
 	}
 }

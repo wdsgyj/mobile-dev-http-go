@@ -86,16 +86,10 @@ func (c *Client) roundTrip(ctx context.Context, req *Request) (*Response, error)
 		pc.key = key
 	}
 
-	resp, keep, err := c.writeRead(ctx, pc, req, hostHeader, absoluteForm)
+	resp, err := c.writeRead(ctx, pc, req, hostHeader, absoluteForm)
 	if err != nil {
 		_ = pc.conn.Close()
 		return nil, err
-	}
-	resp.Body = &responseBody{
-		r:    resp.Body,
-		pc:   pc,
-		pool: c.pool,
-		keep: keep,
 	}
 	return resp, nil
 }
@@ -111,16 +105,36 @@ func (c *Client) dialConn(ctx context.Context, addr string, useTLS bool, proxyUR
 	if err != nil {
 		return nil, "", err
 	}
-
-	if c != nil && c.resolver != nil {
-		if r, ok := c.resolver.(*net.Resolver); ok && r != nil {
-			dialer.Resolver = r
-			conn, err = dialer.DialContext(ctx, "tcp", addr)
-		} else {
-			conn, err = dialWithResolver(ctx, dialer, c, host, port)
-		}
+	listener := listenerFrom(req)
+	if isIPLiteral(host) {
+		network := "tcp"
+		addr := net.JoinHostPort(host, port)
+		listener.ConnectStart(req, network, addr)
+		conn, err = dialer.DialContext(ctx, network, addr)
+		listener.ConnectEnd(req, network, addr, err)
 	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+		ips, err := c.lookupIPAddr(ctx, req, host)
+		if err != nil {
+			return nil, "", err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			network := "tcp"
+			addr := net.JoinHostPort(ip.IP.String(), port)
+			listener.ConnectStart(req, network, addr)
+			conn, err = dialer.DialContext(ctx, network, addr)
+			listener.ConnectEnd(req, network, addr, err)
+			if err == nil {
+				break
+			}
+			lastErr = err
+		}
+		if conn == nil {
+			if lastErr == nil {
+				lastErr = errors.New("dns lookup returned no addresses")
+			}
+			return nil, "", lastErr
+		}
 	}
 	if err != nil {
 		return nil, "", err
@@ -140,7 +154,7 @@ func (c *Client) dialConn(ctx context.Context, addr string, useTLS bool, proxyUR
 		if proxyURL != nil && req != nil && req.URL != nil {
 			serverName = hostOnly(req.URL.Host)
 		}
-		tconn, proto, err = c.wrapTLS(ctx, conn, serverName)
+		tconn, proto, err = c.wrapTLS(ctx, conn, serverName, req)
 		if err != nil {
 			_ = conn.Close()
 			return nil, "", err
@@ -158,33 +172,7 @@ func newPooledConn(conn net.Conn, proto string) *pooledConn {
 	return pc
 }
 
-func dialWithResolver(ctx context.Context, dialer *net.Dialer, c *Client, host, port string) (net.Conn, error) {
-	if dialer == nil {
-		dialer = &net.Dialer{}
-	}
-	if isIPLiteral(host) {
-		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
-	}
-	ips, err := c.lookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	var lastErr error
-	for _, ip := range ips {
-		addr := net.JoinHostPort(ip.IP.String(), port)
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		lastErr = errors.New("dns lookup returned no addresses")
-	}
-	return nil, lastErr
-}
-
-func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string) (net.Conn, string, error) {
+func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string, req *Request) (net.Conn, string, error) {
 	host := serverName
 	cfg := &tls.Config{}
 	if c.tlsConfig != nil {
@@ -198,42 +186,53 @@ func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string) 
 	} else if !containsProto(cfg.NextProtos, "h2") {
 		cfg.NextProtos = append([]string{"h2", "http/1.1"}, cfg.NextProtos...)
 	}
+	listener := listenerFrom(req)
+	listener.SecureConnectStart(req)
 	tlsConn := tls.Client(conn, cfg)
 	deadline := deadlineFromContext(ctx, c.cfg.TLSHandshakeTimeout)
 	if !deadline.IsZero() {
 		_ = tlsConn.SetDeadline(deadline)
 	}
 	if err := tlsConn.Handshake(); err != nil {
+		listener.SecureConnectEnd(req, nil, err)
 		return nil, "", err
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	state := tlsConn.ConnectionState()
+	listener.SecureConnectEnd(req, &state, nil)
 	return tlsConn, state.NegotiatedProtocol, nil
 }
 
-func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, hostHeader string, absoluteForm bool) (*Response, bool, error) {
+func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, hostHeader string, absoluteForm bool) (*Response, error) {
 	deadline := deadlineFromContext(ctx, c.timeout)
 	if !deadline.IsZero() {
 		_ = pc.conn.SetDeadline(deadline)
 	}
 
-	if err := writeRequest(pc.bw, req, hostHeader, absoluteForm); err != nil {
-		return nil, false, err
+	listener := listenerFrom(req)
+	if err := writeRequest(pc.bw, req, hostHeader, absoluteForm, listener); err != nil {
+		return nil, err
 	}
 	if err := pc.bw.Flush(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
-	resp, keep, bodyReader, err := readResponse(pc.br, req)
+	resp, keep, bodyReader, err := readResponse(pc.br, req, listener)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	resp.Body = bodyReader
+	resp.Body = newEventBody(bodyReader, req, listener)
+	resp.Body = &responseBody{
+		r:    resp.Body,
+		pc:   pc,
+		pool: c.pool,
+		keep: keep,
+	}
 	_ = pc.conn.SetDeadline(time.Time{})
-	return resp, keep, nil
+	return resp, nil
 }
 
-func writeRequest(w *bufio.Writer, req *Request, hostHeader string, absoluteForm bool) error {
+func writeRequest(w *bufio.Writer, req *Request, hostHeader string, absoluteForm bool, listener EventListener) error {
 	path := req.URL.RequestURI()
 	if path == "" {
 		path = "/"
@@ -241,6 +240,7 @@ func writeRequest(w *bufio.Writer, req *Request, hostHeader string, absoluteForm
 	if absoluteForm {
 		path = req.URL.String()
 	}
+	listener.RequestHeadersStart(req)
 	if _, err := fmt.Fprintf(w, "%s %s HTTP/1.1\r\n", req.Method, path); err != nil {
 		return err
 	}
@@ -276,25 +276,34 @@ func writeRequest(w *bufio.Writer, req *Request, hostHeader string, absoluteForm
 	if _, err := w.WriteString("\r\n"); err != nil {
 		return err
 	}
+	listener.RequestHeadersEnd(req)
 	if req.Body != nil {
+		listener.RequestBodyStart(req)
+		var written int64
 		defer func() {
 			_ = req.Body.Close()
 		}()
 		if req.ContentLength >= 0 {
-			_, err := io.CopyN(w, req.Body, req.ContentLength)
+			n, err := io.CopyN(w, req.Body, req.ContentLength)
+			written = n
+			listener.RequestBodyEnd(req, written, err)
 			return err
 		}
 		buf := make([]byte, 16*1024)
 		for {
 			n, err := req.Body.Read(buf)
 			if n > 0 {
+				written += int64(n)
 				if _, werr := fmt.Fprintf(w, "%x\r\n", n); werr != nil {
+					listener.RequestBodyEnd(req, written, werr)
 					return werr
 				}
 				if _, werr := w.Write(buf[:n]); werr != nil {
+					listener.RequestBodyEnd(req, written, werr)
 					return werr
 				}
 				if _, werr := w.WriteString("\r\n"); werr != nil {
+					listener.RequestBodyEnd(req, written, werr)
 					return werr
 				}
 			}
@@ -302,18 +311,22 @@ func writeRequest(w *bufio.Writer, req *Request, hostHeader string, absoluteForm
 				break
 			}
 			if err != nil {
+				listener.RequestBodyEnd(req, written, err)
 				return err
 			}
 		}
 		if _, err := w.WriteString("0\r\n\r\n"); err != nil {
+			listener.RequestBodyEnd(req, written, err)
 			return err
 		}
+		listener.RequestBodyEnd(req, written, nil)
 	}
 	return nil
 }
 
-func readResponse(r *bufio.Reader, req *Request) (*Response, bool, io.ReadCloser, error) {
+func readResponse(r *bufio.Reader, req *Request, listener EventListener) (*Response, bool, io.ReadCloser, error) {
 	tp := textproto.NewReader(r)
+	listener.ResponseHeadersStart(req)
 	statusLine, err := tp.ReadLine()
 	if err != nil {
 		return nil, false, nil, err
@@ -346,6 +359,7 @@ func readResponse(r *bufio.Reader, req *Request) (*Response, bool, io.ReadCloser
 		ContentLength: contentLen,
 		Request:       req,
 	}
+	listener.ResponseHeadersEnd(req, resp)
 	return resp, keep, bodyReader, nil
 }
 

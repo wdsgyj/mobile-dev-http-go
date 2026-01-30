@@ -10,20 +10,21 @@ import (
 )
 
 type Client struct {
-	interceptors []Interceptor
-	retry        RetryConfig
-	redirect     RedirectConfig
-	cache        Cache
-	timeout      time.Duration
-	tlsConfig    *tls.Config
-	pool         *connPool
-	cfg          ConnPoolConfig
-	proxyURL     *url.URL
-	proxyErr     error
-	h2pool       *h2Pool
-	enableH2C    bool
-	resolver     DNSResolver
-	userAgent    string
+	interceptors         []Interceptor
+	retry                RetryConfig
+	redirect             RedirectConfig
+	cache                Cache
+	timeout              time.Duration
+	tlsConfig            *tls.Config
+	pool                 *connPool
+	cfg                  ConnPoolConfig
+	proxyURL             *url.URL
+	proxyErr             error
+	h2pool               *h2Pool
+	enableH2C            bool
+	resolver             DNSResolver
+	userAgent            string
+	eventListenerFactory EventListenerFactory
 }
 
 var ErrNilRequest = errors.New("nil request")
@@ -35,6 +36,9 @@ func (c *Client) Do(req *Request) (*Response, error) {
 	if c.proxyErr != nil {
 		return nil, c.proxyErr
 	}
+	listener := c.newEventListener(req)
+	req.eventListener = listener
+	listener.CallStart(req)
 	ctx := req.Context
 	if ctx == nil {
 		ctx = context.Background()
@@ -64,7 +68,13 @@ func (c *Client) Do(req *Request) (*Response, error) {
 	final := func(ctx context.Context, r *Request) (*Response, error) {
 		return c.roundTrip(ctx, r)
 	}
-	return chain(interceptors, final)(ctx, req)
+	resp, err := chain(interceptors, final)(ctx, req)
+	if err != nil {
+		listener.CallFailed(req, err)
+		return nil, err
+	}
+	listener.CallEnd(req, resp)
+	return resp, nil
 }
 
 func (c *Client) Get(url string) (*Response, error) {
