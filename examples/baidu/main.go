@@ -21,5 +21,5 @@ func main() {
 		log.Fatalf("read body: %v", err)
 	}
 	fmt.Printf("status: %s\n", resp.Status)
-	fmt.Printf("bytes: %d\n", len(body))
+	fmt.Printf("bytes: %d\n%s\n", len(body), body)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"strings"
 )
 
 var ErrCannotReplayBody = errors.New("request body cannot be replayed")
@@ -22,6 +23,7 @@ type Request struct {
 	Context        context.Context
 	autoDecompress bool
 	eventListener  EventListener
+	finalProto     string
 }
 
 func NewRequest(method, rawurl string, body []byte) (*Request, error) {
@@ -85,6 +87,29 @@ func (r *Request) Clone() *Request {
 	clone := *r
 	clone.Header = cloneHeader(r.Header)
 	return &clone
+}
+
+// FinalProto returns the negotiated response protocol, e.g. "HTTP/1.1" or "HTTP/2.0".
+func (r *Request) FinalProto() string {
+	if r == nil {
+		return ""
+	}
+	return r.finalProto
+}
+
+// IsHTTP2 reports whether the final protocol is HTTP/2.
+func (r *Request) IsHTTP2() bool {
+	if r == nil {
+		return false
+	}
+	return strings.HasPrefix(r.finalProto, "HTTP/2")
+}
+
+func (r *Request) setFinalProto(proto string) {
+	if r == nil {
+		return
+	}
+	r.finalProto = proto
 }
 
 func (r *Request) Replay() (*Request, error) {

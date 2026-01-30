@@ -210,6 +210,7 @@ func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, ho
 	}
 
 	listener := listenerFrom(req)
+	req.setFinalProto("HTTP/1.1")
 	if err := writeRequest(pc.bw, req, hostHeader, absoluteForm, listener); err != nil {
 		return nil, err
 	}

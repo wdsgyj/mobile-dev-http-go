@@ -1,5 +1,27 @@
 # okhttp-go
 
+## 0.6.1 update
+
+已在 Request 上增加“最终协议”信息，并在网络/缓存路径上设置。现在可以通过 req.FinalProto() 或 req.IsHTTP2() 判断最终协议是 HTTP/1.1 还是 HTTP/2。
+
+新增接口
+
+- Request.FinalProto() string
+- Request.IsHTTP2() bool
+
+设置时机
+
+- HTTP/1.1：在收到响应头后设置
+- HTTP/2：在收到响应头后设置
+- 缓存命中/304 复用：在生成响应时设置
+
+涉及文件
+
+- request.go（字段与方法）
+- transport.go（HTTP/1.1）
+- h2.go（HTTP/2）
+- cache.go（缓存路径）
+
 ## 0.6 update
 
 已新增 EventListener 监控接口，并在 DNS、TCP、TLS、请求/响应头与 body 的关键点进行回调，设计风格参考 OkHttp 的 EventListener。

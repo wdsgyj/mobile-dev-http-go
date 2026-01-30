@@ -330,7 +330,9 @@ func cacheInterceptor(cache Cache) Interceptor {
 		}
 		if ok && entry != nil {
 			if entry.IsFresh() && !reqCC.noCache {
-				return entry.toResponse(req, cachedBody), nil
+				resp := entry.toResponse(req, cachedBody)
+				req.setFinalProto(resp.Proto)
+				return resp, nil
 			}
 			if entry.ETag != "" && req.Header.Get("If-None-Match") == "" {
 				req.Header.Set("If-None-Match", entry.ETag)
@@ -358,7 +360,9 @@ func cacheInterceptor(cache Cache) Interceptor {
 		if resp.StatusCode == 304 && entry != nil {
 			updated := mergeCacheEntry(entry, resp)
 			_ = cache.Update(key, updated)
-			return updated.toResponse(req, cachedBody), nil
+			updatedResp := updated.toResponse(req, cachedBody)
+			req.setFinalProto(updatedResp.Proto)
+			return updatedResp, nil
 		}
 
 		if cachedBody != nil {

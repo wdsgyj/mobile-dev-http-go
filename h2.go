@@ -115,6 +115,7 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 	st := c.newStream()
 
 	endStream := req.Body == nil
+	req.setFinalProto("HTTP/2.0")
 	listener.RequestHeadersStart(req)
 	if err := c.writeHeaders(req, st.id, endStream); err != nil {
 		c.removeStream(st.id)
