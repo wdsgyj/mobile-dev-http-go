@@ -20,6 +20,8 @@ type Client struct {
 	cfg          ConnPoolConfig
 	proxyURL     *url.URL
 	proxyErr     error
+	h2pool       *h2Pool
+	enableH2C    bool
 }
 
 var ErrNilRequest = errors.New("nil request")
@@ -89,5 +91,8 @@ func (c *Client) PostStream(url, contentType string, body io.Reader) (*Response,
 func (c *Client) CloseIdleConnections() {
 	if c.pool != nil {
 		c.pool.closeIdle()
+	}
+	if c.h2pool != nil {
+		c.h2pool.closeAll()
 	}
 }

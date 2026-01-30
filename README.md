@@ -1,5 +1,28 @@
 # okhttp-go
 
+## 0.3 update
+
+HTTP/2 is now a persistent, multiplexed connection (single h2 connection with concurrent streams), h2c prior‑knowledge is supported via Options.EnableH2C, and cache logic now honors Vary plus conditional
+revalidation with ETag/If‑Modified‑Since (including disk cache metadata). Tests were expanded to cover multiplexing, h2c, and Vary; all pass.
+
+Key changes and where/why
+
+- HTTP/2 multiplexer + pool: h2.go, h2_pool.go
+    - Dedicated h2 client with stream map + read loop; writes are synchronized; streams are multiplexed on one conn.
+- Transport selection & ALPN routing: transport.go
+    - HTTPS: reuse pooled h2 connection when ALPN negotiates h2; otherwise HTTP/1.1.
+    - HTTP with EnableH2C: uses h2c prior‑knowledge (cleartext) and skips HTTP/1.1.
+- Cache Vary + revalidation: cache.go
+    - Parses Vary, stores vary values, avoids mismatched reuse, and updates metadata on 304.
+    - Disk cache meta now persists Vary and VaryValues.
+- Client options: options.go, client.go
+    - Added EnableH2C and h2 pool lifecycle.
+
+Tests added/updated
+
+- TestHTTP2Multiplex, TestH2C, TestCacheVary in client_test.go
+- Full test suite passes.
+
 ## 0.2 update
 
 remind：核心传输仍然只用 net.Conn（没有用 net/http/http.Client），新增 HTTP/2、代理、流式 body、磁盘缓存 + ETag/If-Modified-Since 语义。并把 API 调整为更 Go‑style 的流式读写。
@@ -25,26 +48,34 @@ remind：核心传输仍然只用 net.Conn（没有用 net/http/http.Client）�
 
 - 代理
 
+```golang
 client := okhttp.NewClient(okhttp.Options{
-ProxyURL: "http://user:pass@127.0.0.1:8080",
+    ProxyURL: "http://user:pass@127.0.0.1:8080",
 })
+```
 
 - 磁盘缓存
 
+```golang
 cache, _ := okhttp.NewDiskCache("cache-dir")
 client := okhttp.NewClient(okhttp.Options{Cache: cache})
+```
 
 - 流式 body（请求/响应）
 
+```golang
 req, _ := okhttp.NewRequestReader("POST", url, reader)
 resp, _ := client.Do(req)
 defer resp.Body.Close()
 data, _ := io.ReadAll(resp.Body)
+```
 
 测试与示例
 
+```shell
 go test ./...
 go run ./examples/baidu
+```
 
 小结 / 限制说明
 

@@ -15,6 +15,7 @@ type Options struct {
 	Redirect     RedirectConfig
 	Interceptors []Interceptor
 	ProxyURL     string
+	EnableH2C    bool
 }
 
 type ConnPoolConfig struct {
@@ -86,5 +87,7 @@ func NewClient(opts Options) *Client {
 		cfg:          opts.ConnPool,
 		proxyURL:     proxyURL,
 		proxyErr:     proxyErr,
+		h2pool:       newH2Pool(),
+		enableH2C:    opts.EnableH2C,
 	}
 }

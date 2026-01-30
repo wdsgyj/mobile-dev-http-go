@@ -3,7 +3,9 @@ package okhttp
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/net/http2"
 )
 
 func TestInterceptorOrder(t *testing.T) {
@@ -188,6 +192,52 @@ func TestCacheRevalidateETag(t *testing.T) {
 	}
 }
 
+func TestCacheVary(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Vary", "Accept-Language")
+		lang := r.Header.Get("Accept-Language")
+		if lang == "" {
+			lang = "none"
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(lang))
+	}))
+	defer srv.Close()
+
+	cache := NewMemoryCache(10)
+	client := NewClient(Options{Cache: cache})
+
+	req1, _ := NewRequest("GET", srv.URL, nil)
+	req1.Header.Set("Accept-Language", "en")
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if string(body1) != "en" {
+		t.Fatalf("first body: %q", body1)
+	}
+
+	req2, _ := NewRequest("GET", srv.URL, nil)
+	req2.Header.Set("Accept-Language", "fr")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("second get: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "fr" {
+		t.Fatalf("second body: %q", body2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 2 {
+		t.Fatalf("hits: got %d want 2", got)
+	}
+}
+
 func TestDiskCache(t *testing.T) {
 	dir := t.TempDir()
 	cache, err := NewDiskCache(filepath.Join(dir, "cache"))
@@ -322,6 +372,91 @@ func TestHTTP2(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if string(body) != "h2" {
+		t.Fatalf("body: %q", body)
+	}
+	if !strings.HasPrefix(resp.Proto, "HTTP/2") {
+		t.Fatalf("proto: %s", resp.Proto)
+	}
+}
+
+func TestHTTP2Multiplex(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := NewClient(Options{
+		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+	})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get(srv.URL)
+			if err != nil {
+				errs <- err
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if string(body) != "ok" {
+				errs <- errors.New("bad body")
+				return
+			}
+			if !strings.HasPrefix(resp.Proto, "HTTP/2") {
+				errs <- errors.New("not h2")
+				return
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestH2C(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				h2s := &http2.Server{}
+				h2s.ServeConn(c, &http2.ServeConnOpts{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("h2c"))
+					}),
+				})
+			}(conn)
+		}
+	}()
+
+	client := NewClient(Options{EnableH2C: true})
+	resp, err := client.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("h2c get: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "h2c" {
 		t.Fatalf("body: %q", body)
 	}
 	if !strings.HasPrefix(resp.Proto, "HTTP/2") {

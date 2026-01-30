@@ -32,6 +32,8 @@ type CacheEntry struct {
 	Expiry       time.Time
 	ETag         string
 	LastModified string
+	Vary         []string
+	VaryValues   map[string]string
 }
 
 func (e *CacheEntry) IsFresh() bool {
@@ -165,6 +167,8 @@ type diskMeta struct {
 	Expiry       int64
 	ETag         string
 	LastModified string
+	Vary         []string
+	VaryValues   map[string]string
 }
 
 func NewDiskCache(dir string) (*DiskCache, error) {
@@ -197,6 +201,8 @@ func (d *DiskCache) Get(key string) (*CacheEntry, io.ReadCloser, bool) {
 		Expiry:       time.Unix(0, meta.Expiry),
 		ETag:         meta.ETag,
 		LastModified: meta.LastModified,
+		Vary:         meta.Vary,
+		VaryValues:   meta.VaryValues,
 	}
 	return entry, file, true
 }
@@ -234,6 +240,8 @@ func (d *DiskCache) Put(key string, entry *CacheEntry, body io.Reader) error {
 		Expiry:       entry.Expiry.UnixNano(),
 		ETag:         entry.ETag,
 		LastModified: entry.LastModified,
+		Vary:         entry.Vary,
+		VaryValues:   entry.VaryValues,
 	}
 	mb, err := json.Marshal(&meta)
 	if err != nil {
@@ -268,6 +276,8 @@ func (d *DiskCache) Update(key string, entry *CacheEntry) error {
 		Expiry:       entry.Expiry.UnixNano(),
 		ETag:         entry.ETag,
 		LastModified: entry.LastModified,
+		Vary:         entry.Vary,
+		VaryValues:   entry.VaryValues,
 	}
 	mb, err := json.Marshal(&meta)
 	if err != nil {
@@ -309,6 +319,15 @@ func cacheInterceptor(cache Cache) Interceptor {
 
 		key := cacheKey(req)
 		entry, cachedBody, ok := cache.Get(key)
+		if ok && entry != nil {
+			if !entry.matchVary(req) {
+				if cachedBody != nil {
+					_ = cachedBody.Close()
+				}
+				entry = nil
+				ok = false
+			}
+		}
 		if ok && entry != nil {
 			if entry.IsFresh() && !reqCC.noCache {
 				return entry.toResponse(req, cachedBody), nil
@@ -403,6 +422,10 @@ func buildCacheEntry(resp *Response) (*CacheEntry, bool) {
 	if cc.noStore {
 		return nil, false
 	}
+	vary, ok := parseVary(resp.HeaderGet("Vary"))
+	if !ok {
+		return nil, false
+	}
 	var expiry time.Time
 	if cc.set {
 		expiry = time.Now().Add(cc.maxAge)
@@ -422,6 +445,8 @@ func buildCacheEntry(resp *Response) (*CacheEntry, bool) {
 		Expiry:       expiry,
 		ETag:         resp.HeaderGet("ETag"),
 		LastModified: resp.HeaderGet("Last-Modified"),
+		Vary:         vary,
+		VaryValues:   buildVaryValues(resp.Request, vary),
 	}, true
 }
 
@@ -450,6 +475,63 @@ func mergeCacheEntry(entry *CacheEntry, resp *Response) *CacheEntry {
 		}
 	}
 	return &updated
+}
+
+func parseVary(value string) ([]string, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, true
+	}
+	parts := strings.Split(value, ",")
+	var out []string
+	for _, part := range parts {
+		k := strings.TrimSpace(part)
+		if k == "" {
+			continue
+		}
+		if k == "*" {
+			return nil, false
+		}
+		out = append(out, canonicalHeaderKey(k))
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, true
+}
+
+func buildVaryValues(req *Request, vary []string) map[string]string {
+	if req == nil || len(vary) == 0 {
+		return nil
+	}
+	if req.Header == nil {
+		return nil
+	}
+	out := make(map[string]string, len(vary))
+	for _, k := range vary {
+		out[k] = strings.Join(req.Header.Values(k), ",")
+	}
+	return out
+}
+
+func (e *CacheEntry) matchVary(req *Request) bool {
+	if e == nil || len(e.Vary) == 0 {
+		return true
+	}
+	if req == nil || req.Header == nil {
+		return false
+	}
+	for _, k := range e.Vary {
+		want := ""
+		if e.VaryValues != nil {
+			want = e.VaryValues[k]
+		}
+		got := strings.Join(req.Header.Values(k), ",")
+		if got != want {
+			return false
+		}
+	}
+	return true
 }
 
 type cachingBody struct {
