@@ -1,5 +1,43 @@
 # okhttp-go
 
+## 0.6.2 update
+
+已在复用 pooledConn 前做健康检查：如果 socket 已关闭或出现错误，就不会复用而是新建连接。
+
+实现要点
+
+- 在 connPool.get 中引入 isPooledConnHealthy
+- 通过 SetReadDeadline(time.Now()) + bufio.Reader.Peek(1) 判断：
+  - 超时 => 连接可用
+  - 有数据/EOF/其他错误 => 不可复用，直接关闭
+
+变更位置
+
+- connpool.go（新增健康检查逻辑）
+
+已添加只支持 IPv4 的 DNSResolver 实现，并补了测试。
+
+新增内容
+
+- IPv4OnlyResolver（dns.go）：过滤掉 IPv6 地址；若无 IPv4 则返回错误
+- 测试：dns_test.go
+
+用法示例
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  Resolver: okhttp.IPv4OnlyResolver{},
+})
+```
+
+IPAddr.To4() 对 IPv4‑mapped IPv6（例如 ::ffff:127.0.0.1）会得到相同的 IPv4 字节，所以可能重复。
+已在 IPv4OnlyResolver 中做去重：按 ip4.String() 去重，保留最先出现的。
+
+改动
+
+- dns.go：IPv4OnlyResolver 去重
+- dns_test.go：新增 IPv4‑mapped IPv6 重复场景
+
 ## 0.6.1 update
 
 已在 Request 上增加“最终协议”信息，并在网络/缓存路径上设置。现在可以通过 req.FinalProto() 或 req.IsHTTP2() 判断最终协议是 HTTP/1.1 还是 HTTP/2。
