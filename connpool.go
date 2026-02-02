@@ -2,6 +2,7 @@ package okhttp
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -52,6 +53,10 @@ func (p *connPool) get(key string) *pooledConn {
 			_ = pc.conn.Close()
 			continue
 		}
+		if !isPooledConnHealthy(pc) {
+			_ = pc.conn.Close()
+			continue
+		}
 		return pc
 	}
 	return nil
@@ -92,4 +97,25 @@ func (p *connPool) closeIdle() {
 		delete(p.conns, key)
 	}
 	p.idleTotal = 0
+}
+
+func isPooledConnHealthy(pc *pooledConn) bool {
+	if pc == nil || pc.conn == nil {
+		return false
+	}
+	if pc.br == nil {
+		pc.br = bufio.NewReader(pc.conn)
+	}
+	_ = pc.conn.SetReadDeadline(time.Now())
+	_, err := pc.br.Peek(1)
+	_ = pc.conn.SetReadDeadline(time.Time{})
+	if err == nil {
+		// Unexpected data available; treat as not reusable.
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return false
 }
