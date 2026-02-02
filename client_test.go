@@ -2,7 +2,10 @@ package okhttp
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -143,6 +146,14 @@ func TestCacheHit(t *testing.T) {
 	if string(body1) != "cached" {
 		t.Fatalf("first body: %q", body1)
 	}
+	if entry, body, ok := cache.Get(cacheKey(resp1.Request)); !ok || entry == nil {
+		if body != nil {
+			_ = body.Close()
+		}
+		t.Fatalf("cache entry missing")
+	} else if body != nil {
+		_ = body.Close()
+	}
 
 	resp2, err := client.Get(srv.URL)
 	if err != nil {
@@ -243,6 +254,129 @@ func TestCacheVary(t *testing.T) {
 	}
 }
 
+func TestCacheOnlyIfCached(t *testing.T) {
+	cache := NewMemoryCache(10)
+	client := NewClient(Options{Cache: cache})
+
+	req, err := NewRequest("GET", "http://example.test/resource", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Cache-Control", "only-if-cached")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if resp.StatusCode != 504 {
+		t.Fatalf("status: got %d want 504", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestCacheMaxStale(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Cache-Control", "max-age=0")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("stale"))
+	}))
+	defer srv.Close()
+
+	cache := NewMemoryCache(10)
+	client := NewClient(Options{Cache: cache})
+
+	resp1, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+
+	req, _ := NewRequest("GET", srv.URL, nil)
+	req.Header.Set("Cache-Control", "max-stale=60")
+	resp2, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("second get: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "stale" {
+		t.Fatalf("body: %q", body2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("hits: got %d want 1", got)
+	}
+}
+
+func TestCacheMinFresh(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fresh"))
+	}))
+	defer srv.Close()
+
+	cache := NewMemoryCache(10)
+	client := NewClient(Options{Cache: cache})
+
+	resp1, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+
+	req, _ := NewRequest("GET", srv.URL, nil)
+	req.Header.Set("Cache-Control", "min-fresh=120")
+	resp2, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("second get: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if got := atomic.LoadInt32(&hits); got != 2 {
+		t.Fatalf("hits: got %d want 2", got)
+	}
+}
+
+func TestCacheStaleIfError(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Cache-Control", "max-age=0, stale-if-error=60")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("cached"))
+	}))
+	defer srv.Close()
+
+	cache := NewMemoryCache(10)
+	client := NewClient(Options{Cache: cache})
+
+	resp1, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("first get: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+
+	srv.Close()
+	resp2, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("stale-if-error get: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "cached" {
+		t.Fatalf("body: %q", body2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("hits: got %d want 1", got)
+	}
+}
+
 func TestDiskCache(t *testing.T) {
 	dir := t.TempDir()
 	cache, err := NewDiskCache(filepath.Join(dir, "cache"))
@@ -298,6 +432,86 @@ func TestTLS(t *testing.T) {
 	_ = resp.Body.Close()
 	if string(body) != "secure" {
 		t.Fatalf("body: %q", body)
+	}
+}
+
+func TestCertificatePinner(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("pinned"))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	host := hostOnly(u.Host)
+
+	certDER := srv.TLS.Certificates[0].Certificate[0]
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	pin := "sha256/" + base64.StdEncoding.EncodeToString(sum[:])
+	pinner, err := NewCertificatePinner(map[string][]string{
+		host: []string{pin},
+	})
+	if err != nil {
+		t.Fatalf("pinner: %v", err)
+	}
+
+	client := NewClient(Options{
+		TLSConfig:         &tls.Config{InsecureSkipVerify: true},
+		CertificatePinner: pinner,
+	})
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("pinned get: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	bad, err := NewCertificatePinner(map[string][]string{
+		host: []string{"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+	})
+	if err != nil {
+		t.Fatalf("bad pinner: %v", err)
+	}
+	badClient := NewClient(Options{
+		TLSConfig:         &tls.Config{InsecureSkipVerify: true},
+		CertificatePinner: bad,
+	})
+	if _, err := badClient.Get(srv.URL); err == nil {
+		t.Fatalf("expected pinning error")
+	}
+}
+
+func TestHostnameVerifier(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	host := hostOnly(u.Host)
+
+	verifier := HostnameVerifierFunc(func(h string, state *tls.ConnectionState) error {
+		if h == host {
+			return errors.New("blocked")
+		}
+		return nil
+	})
+
+	client := NewClient(Options{
+		TLSConfig:        &tls.Config{InsecureSkipVerify: true},
+		HostnameVerifier: verifier,
+	})
+	if _, err := client.Get(srv.URL); err == nil {
+		t.Fatalf("expected verifier error")
 	}
 }
 

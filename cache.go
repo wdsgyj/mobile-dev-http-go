@@ -34,6 +34,8 @@ type CacheEntry struct {
 	LastModified string
 	Vary         []string
 	VaryValues   map[string]string
+	SentAt       time.Time
+	ReceivedAt   time.Time
 }
 
 func (e *CacheEntry) IsFresh() bool {
@@ -57,6 +59,8 @@ func (e *CacheEntry) toResponse(req *Request, body io.ReadCloser) *Response {
 		Header:     cloneHeader(e.Header),
 		Body:       body,
 		Request:    req,
+		SentAt:     e.SentAt,
+		ReceivedAt: e.ReceivedAt,
 	}
 }
 
@@ -169,6 +173,8 @@ type diskMeta struct {
 	LastModified string
 	Vary         []string
 	VaryValues   map[string]string
+	SentAt       int64
+	ReceivedAt   int64
 }
 
 func NewDiskCache(dir string) (*DiskCache, error) {
@@ -203,6 +209,8 @@ func (d *DiskCache) Get(key string) (*CacheEntry, io.ReadCloser, bool) {
 		LastModified: meta.LastModified,
 		Vary:         meta.Vary,
 		VaryValues:   meta.VaryValues,
+		SentAt:       time.Unix(0, meta.SentAt),
+		ReceivedAt:   time.Unix(0, meta.ReceivedAt),
 	}
 	return entry, file, true
 }
@@ -242,6 +250,8 @@ func (d *DiskCache) Put(key string, entry *CacheEntry, body io.Reader) error {
 		LastModified: entry.LastModified,
 		Vary:         entry.Vary,
 		VaryValues:   entry.VaryValues,
+		SentAt:       entry.SentAt.UnixNano(),
+		ReceivedAt:   entry.ReceivedAt.UnixNano(),
 	}
 	mb, err := json.Marshal(&meta)
 	if err != nil {
@@ -278,6 +288,8 @@ func (d *DiskCache) Update(key string, entry *CacheEntry) error {
 		LastModified: entry.LastModified,
 		Vary:         entry.Vary,
 		VaryValues:   entry.VaryValues,
+		SentAt:       entry.SentAt.UnixNano(),
+		ReceivedAt:   entry.ReceivedAt.UnixNano(),
 	}
 	mb, err := json.Marshal(&meta)
 	if err != nil {
@@ -316,6 +328,12 @@ func cacheInterceptor(cache Cache) Interceptor {
 			req.Header = NewHeader()
 		}
 		reqCC := parseCacheControl(req.Header.Get("Cache-Control"))
+		if strings.Contains(strings.ToLower(req.Header.Get("Pragma")), "no-cache") {
+			reqCC.noCache = true
+		}
+		if reqCC.noStore {
+			return next(ctx, req)
+		}
 
 		key := cacheKey(req)
 		entry, cachedBody, ok := cache.Get(key)
@@ -328,33 +346,89 @@ func cacheInterceptor(cache Cache) Interceptor {
 				ok = false
 			}
 		}
-		if ok && entry != nil {
-			if entry.IsFresh() && !reqCC.noCache {
+		if ok && entry != nil && !entry.allowsRequest(req) {
+			if cachedBody != nil {
+				_ = cachedBody.Close()
+			}
+			entry = nil
+			ok = false
+		}
+		if entry == nil {
+			if reqCC.onlyIfCached {
+				return onlyIfCachedResponse(req), nil
+			}
+			resp, err := next(ctx, req)
+			if err != nil || resp == nil {
+				return resp, err
+			}
+			if reqCC.noStore {
+				return resp, nil
+			}
+			entry, ok = buildCacheEntry(resp)
+			if !ok {
+				return resp, nil
+			}
+			resp.Body = newCachingBody(resp.Body, func(body []byte) {
+				_ = cache.Put(key, entry, bytes.NewReader(body))
+			})
+			return resp, nil
+		}
+
+		respCC := parseCacheControl(entry.Header.Get("Cache-Control"))
+		now := time.Now()
+		age := cacheResponseAge(entry, now)
+		freshness := computeFreshnessLifetime(entry, respCC)
+		if freshness == 0 && !entry.Expiry.IsZero() && !entry.ReceivedAt.IsZero() {
+			if exp := entry.Expiry.Sub(entry.ReceivedAt); exp > 0 {
+				freshness = exp
+			}
+		}
+		if reqCC.maxAgeSet && freshness > 0 && reqCC.maxAge < freshness {
+			freshness = reqCC.maxAge
+		}
+		minFresh := time.Duration(0)
+		if reqCC.minFreshSet {
+			minFresh = reqCC.minFresh
+		}
+		freshEnough := age+minFresh <= freshness
+		if freshEnough && !reqCC.noCache && !hasConditions(req) {
+			resp := entry.toResponse(req, cachedBody)
+			req.setFinalProto(resp.Proto)
+			return resp, nil
+		}
+
+		staleness := age - freshness
+		if staleness < 0 {
+			staleness = 0
+		}
+		if !reqCC.noCache && !respCC.mustRevalidate && !respCC.proxyRevalidate && !hasConditions(req) {
+			allowed, ok := allowedStale(reqCC, respCC)
+			if ok && staleness <= allowed {
 				resp := entry.toResponse(req, cachedBody)
 				req.setFinalProto(resp.Proto)
 				return resp, nil
 			}
-			if entry.ETag != "" && req.Header.Get("If-None-Match") == "" {
-				req.Header.Set("If-None-Match", entry.ETag)
-			}
-			if entry.LastModified != "" && req.Header.Get("If-Modified-Since") == "" {
-				req.Header.Set("If-Modified-Since", entry.LastModified)
-			}
 		}
 
+		if reqCC.onlyIfCached {
+			if cachedBody != nil {
+				_ = cachedBody.Close()
+			}
+			return onlyIfCachedResponse(req), nil
+		}
+
+		addConditionalHeaders(req, entry)
 		resp, err := next(ctx, req)
 		if err != nil || resp == nil {
+			if entry != nil && cachedBody != nil && staleIfErrorAllowed(reqCC, respCC, staleness) {
+				resp := entry.toResponse(req, cachedBody)
+				req.setFinalProto(resp.Proto)
+				return resp, nil
+			}
 			if cachedBody != nil {
 				_ = cachedBody.Close()
 			}
 			return resp, err
-		}
-
-		if reqCC.noStore {
-			if cachedBody != nil {
-				_ = cachedBody.Close()
-			}
-			return resp, nil
 		}
 
 		if resp.StatusCode == 304 && entry != nil {
@@ -369,6 +443,9 @@ func cacheInterceptor(cache Cache) Interceptor {
 			_ = cachedBody.Close()
 		}
 
+		if reqCC.noStore {
+			return resp, nil
+		}
 		entry, ok = buildCacheEntry(resp)
 		if !ok {
 			return resp, nil
@@ -385,10 +462,25 @@ func cacheKey(req *Request) string {
 }
 
 type cacheControl struct {
-	noStore bool
-	noCache bool
-	maxAge  time.Duration
-	set     bool
+	noStore                 bool
+	noCache                 bool
+	public                  bool
+	maxAge                  time.Duration
+	maxAgeSet               bool
+	sMaxAge                 time.Duration
+	sMaxAgeSet              bool
+	maxStale                time.Duration
+	maxStaleSet             bool
+	maxStaleUnlimited       bool
+	minFresh                time.Duration
+	minFreshSet             bool
+	onlyIfCached            bool
+	mustRevalidate          bool
+	proxyRevalidate         bool
+	staleWhileRevalidate    time.Duration
+	staleWhileRevalidateSet bool
+	staleIfError            time.Duration
+	staleIfErrorSet         bool
 }
 
 func parseCacheControl(value string) cacheControl {
@@ -399,27 +491,265 @@ func parseCacheControl(value string) cacheControl {
 	parts := strings.Split(value, ",")
 	for _, part := range parts {
 		directive := strings.TrimSpace(strings.ToLower(part))
+		if directive == "" {
+			continue
+		}
 		switch {
 		case directive == "no-store":
 			cc.noStore = true
-		case directive == "no-cache":
+		case directive == "no-cache" || strings.HasPrefix(directive, "no-cache="):
 			cc.noCache = true
+		case directive == "public":
+			cc.public = true
+		case directive == "only-if-cached":
+			cc.onlyIfCached = true
+		case directive == "must-revalidate":
+			cc.mustRevalidate = true
+		case directive == "proxy-revalidate":
+			cc.proxyRevalidate = true
+		case directive == "max-stale":
+			cc.maxStaleSet = true
+			cc.maxStaleUnlimited = true
 		case strings.HasPrefix(directive, "max-age="):
 			secs := strings.TrimPrefix(directive, "max-age=")
 			if n, err := strconv.Atoi(secs); err == nil {
 				cc.maxAge = time.Duration(n) * time.Second
-				cc.set = true
+				cc.maxAgeSet = true
+			}
+		case strings.HasPrefix(directive, "s-maxage="):
+			secs := strings.TrimPrefix(directive, "s-maxage=")
+			if n, err := strconv.Atoi(secs); err == nil {
+				cc.sMaxAge = time.Duration(n) * time.Second
+				cc.sMaxAgeSet = true
+			}
+		case strings.HasPrefix(directive, "max-stale="):
+			secs := strings.TrimPrefix(directive, "max-stale=")
+			if n, err := strconv.Atoi(secs); err == nil {
+				cc.maxStale = time.Duration(n) * time.Second
+				cc.maxStaleSet = true
+			}
+		case strings.HasPrefix(directive, "min-fresh="):
+			secs := strings.TrimPrefix(directive, "min-fresh=")
+			if n, err := strconv.Atoi(secs); err == nil {
+				cc.minFresh = time.Duration(n) * time.Second
+				cc.minFreshSet = true
+			}
+		case strings.HasPrefix(directive, "stale-while-revalidate="):
+			secs := strings.TrimPrefix(directive, "stale-while-revalidate=")
+			if n, err := strconv.Atoi(secs); err == nil {
+				cc.staleWhileRevalidate = time.Duration(n) * time.Second
+				cc.staleWhileRevalidateSet = true
+			}
+		case strings.HasPrefix(directive, "stale-if-error="):
+			secs := strings.TrimPrefix(directive, "stale-if-error=")
+			if n, err := strconv.Atoi(secs); err == nil {
+				cc.staleIfError = time.Duration(n) * time.Second
+				cc.staleIfErrorSet = true
 			}
 		}
 	}
 	return cc
 }
 
+func hasConditions(req *Request) bool {
+	if req == nil || req.Header == nil {
+		return false
+	}
+	if req.Header.Get("If-None-Match") != "" {
+		return true
+	}
+	if req.Header.Get("If-Modified-Since") != "" {
+		return true
+	}
+	return false
+}
+
+func addConditionalHeaders(req *Request, entry *CacheEntry) bool {
+	if req == nil || entry == nil {
+		return false
+	}
+	if req.Header == nil {
+		req.Header = NewHeader()
+	}
+	added := false
+	if entry.ETag != "" && req.Header.Get("If-None-Match") == "" {
+		req.Header.Set("If-None-Match", entry.ETag)
+		added = true
+	}
+	if entry.LastModified != "" && req.Header.Get("If-Modified-Since") == "" {
+		req.Header.Set("If-Modified-Since", entry.LastModified)
+		added = true
+	}
+	if !added {
+		if date := entry.Header.Get("Date"); date != "" && req.Header.Get("If-Modified-Since") == "" && req.Header.Get("If-None-Match") == "" {
+			req.Header.Set("If-Modified-Since", date)
+			added = true
+		}
+	}
+	return added
+}
+
+func allowedStale(reqCC, respCC cacheControl) (time.Duration, bool) {
+	var allowed time.Duration
+	ok := false
+	if reqCC.maxStaleSet {
+		ok = true
+		if reqCC.maxStaleUnlimited {
+			allowed = time.Duration(1<<63 - 1)
+		} else {
+			allowed = reqCC.maxStale
+		}
+	}
+	if respCC.staleWhileRevalidateSet {
+		if !ok || respCC.staleWhileRevalidate > allowed {
+			allowed = respCC.staleWhileRevalidate
+			ok = true
+		}
+	}
+	return allowed, ok
+}
+
+func staleIfErrorAllowed(reqCC, respCC cacheControl, staleness time.Duration) bool {
+	var allowed time.Duration
+	ok := false
+	if respCC.staleIfErrorSet {
+		allowed = respCC.staleIfError
+		ok = true
+	}
+	if reqCC.staleIfErrorSet && reqCC.staleIfError > allowed {
+		allowed = reqCC.staleIfError
+		ok = true
+	}
+	if !ok {
+		return false
+	}
+	return staleness <= allowed
+}
+
+func cacheResponseAge(entry *CacheEntry, now time.Time) time.Duration {
+	if entry == nil {
+		return 0
+	}
+	receivedAt := entry.ReceivedAt
+	if receivedAt.IsZero() {
+		receivedAt = now
+	}
+	sentAt := entry.SentAt
+	if sentAt.IsZero() {
+		sentAt = receivedAt
+	}
+	dateValue := time.Time{}
+	if date := entry.Header.Get("Date"); date != "" {
+		if t, err := parseHTTPTime(date); err == nil {
+			dateValue = t
+		}
+	}
+	apparentAge := time.Duration(0)
+	if !dateValue.IsZero() {
+		if diff := receivedAt.Sub(dateValue); diff > 0 {
+			apparentAge = diff
+		}
+	}
+	ageValue := parseAgeValue(entry.Header.Get("Age"))
+	if ageValue > apparentAge {
+		apparentAge = ageValue
+	}
+	responseDelay := receivedAt.Sub(sentAt)
+	if responseDelay < 0 {
+		responseDelay = 0
+	}
+	correctedInitialAge := apparentAge + responseDelay
+	residentTime := now.Sub(receivedAt)
+	if residentTime < 0 {
+		residentTime = 0
+	}
+	return correctedInitialAge + residentTime
+}
+
+func computeFreshnessLifetime(entry *CacheEntry, respCC cacheControl) time.Duration {
+	if entry == nil {
+		return 0
+	}
+	if respCC.noCache {
+		return 0
+	}
+	if respCC.sMaxAgeSet {
+		return respCC.sMaxAge
+	}
+	if respCC.maxAgeSet {
+		return respCC.maxAge
+	}
+	date := time.Time{}
+	if v := entry.Header.Get("Date"); v != "" {
+		if t, err := parseHTTPTime(v); err == nil {
+			date = t
+		}
+	}
+	if date.IsZero() {
+		date = entry.ReceivedAt
+	}
+	if exp := entry.Header.Get("Expires"); exp != "" {
+		if t, err := parseHTTPTime(exp); err == nil {
+			lifetime := t.Sub(date)
+			if lifetime < 0 {
+				return 0
+			}
+			return lifetime
+		}
+	}
+	if lm := entry.Header.Get("Last-Modified"); lm != "" && !date.IsZero() {
+		if t, err := parseHTTPTime(lm); err == nil {
+			if diff := date.Sub(t); diff > 0 {
+				return diff / 10
+			}
+		}
+	}
+	return 0
+}
+
+func parseAgeValue(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+func onlyIfCachedResponse(req *Request) *Response {
+	resp := &Response{
+		StatusCode: 504,
+		Status:     "504 Gateway Timeout",
+		Proto:      "HTTP/1.1",
+		Header:     NewHeader(),
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+		Request:    req,
+	}
+	if req != nil {
+		req.setFinalProto(resp.Proto)
+	}
+	return resp
+}
+
+func (e *CacheEntry) allowsRequest(req *Request) bool {
+	if e == nil || req == nil || req.Header == nil {
+		return true
+	}
+	if req.Header.Get("Authorization") == "" {
+		return true
+	}
+	respCC := parseCacheControl(e.Header.Get("Cache-Control"))
+	if respCC.public || respCC.mustRevalidate || respCC.proxyRevalidate || respCC.sMaxAgeSet || respCC.maxAgeSet {
+		return true
+	}
+	return false
+}
+
 func buildCacheEntry(resp *Response) (*CacheEntry, bool) {
 	if resp == nil || resp.Request == nil || !strings.EqualFold(resp.Request.Method, "GET") {
-		return nil, false
-	}
-	if resp.StatusCode != 200 {
 		return nil, false
 	}
 	cc := parseCacheControl(resp.HeaderGet("Cache-Control"))
@@ -430,28 +760,48 @@ func buildCacheEntry(resp *Response) (*CacheEntry, bool) {
 	if !ok {
 		return nil, false
 	}
-	var expiry time.Time
-	if cc.set {
-		expiry = time.Now().Add(cc.maxAge)
-	} else if exp := resp.HeaderGet("Expires"); exp != "" {
-		if t, err := parseHTTPTime(exp); err == nil {
-			expiry = t
-		}
-	}
-	if expiry.IsZero() {
+	if !isCacheableStatus(resp.StatusCode, cc, resp.HeaderGet("Expires") != "") {
 		return nil, false
 	}
-	return &CacheEntry{
+	if resp.Request.Header != nil && resp.Request.Header.Get("Authorization") != "" {
+		if !cc.public && !cc.mustRevalidate && !cc.proxyRevalidate && !cc.sMaxAgeSet && !cc.maxAgeSet {
+			return nil, false
+		}
+	}
+	entry := &CacheEntry{
 		StatusCode:   resp.StatusCode,
 		Status:       resp.Status,
 		Proto:        resp.Proto,
 		Header:       cloneHeader(resp.Header),
-		Expiry:       expiry,
 		ETag:         resp.HeaderGet("ETag"),
 		LastModified: resp.HeaderGet("Last-Modified"),
 		Vary:         vary,
 		VaryValues:   buildVaryValues(resp.Request, vary),
-	}, true
+		SentAt:       resp.SentAt,
+		ReceivedAt:   resp.ReceivedAt,
+	}
+	if entry.ReceivedAt.IsZero() {
+		entry.ReceivedAt = time.Now()
+	}
+	if entry.SentAt.IsZero() {
+		entry.SentAt = entry.ReceivedAt
+	}
+	freshness := computeFreshnessLifetime(entry, cc)
+	if freshness > 0 {
+		entry.Expiry = entry.ReceivedAt.Add(freshness)
+	}
+	return entry, true
+}
+
+func isCacheableStatus(code int, cc cacheControl, hasExpires bool) bool {
+	switch code {
+	case 200, 203, 204, 300, 301, 404, 405, 410, 414, 501:
+		return true
+	case 302, 307, 308:
+		return cc.maxAgeSet || cc.sMaxAgeSet || hasExpires
+	default:
+		return false
+	}
 }
 
 func mergeCacheEntry(entry *CacheEntry, resp *Response) *CacheEntry {
@@ -470,13 +820,20 @@ func mergeCacheEntry(entry *CacheEntry, resp *Response) *CacheEntry {
 	if v := resp.HeaderGet("Last-Modified"); v != "" {
 		updated.LastModified = v
 	}
+	updated.SentAt = resp.SentAt
+	updated.ReceivedAt = resp.ReceivedAt
+	if updated.ReceivedAt.IsZero() {
+		updated.ReceivedAt = time.Now()
+	}
+	if updated.SentAt.IsZero() {
+		updated.SentAt = updated.ReceivedAt
+	}
 	cc := parseCacheControl(updated.Header.Get("Cache-Control"))
-	if cc.set {
-		updated.Expiry = time.Now().Add(cc.maxAge)
-	} else if exp := updated.Header.Get("Expires"); exp != "" {
-		if t, err := parseHTTPTime(exp); err == nil {
-			updated.Expiry = t
-		}
+	freshness := computeFreshnessLifetime(&updated, cc)
+	if freshness > 0 {
+		updated.Expiry = updated.ReceivedAt.Add(freshness)
+	} else {
+		updated.Expiry = time.Time{}
 	}
 	return &updated
 }

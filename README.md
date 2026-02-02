@@ -1,5 +1,159 @@
 # okhttp-go
 
+## Guide
+
+本库是一个基于 net.Conn 的 HTTP 客户端实现，不依赖 net/http.Client。支持拦截器、重试/重定向、连接池、磁盘/内存缓存、TLS、HTTP/2 多路复用、h2c（prior knowledge）、代理、可插拔 DNS、自动压缩解压、事件监控等。
+
+### 快速开始
+
+```golang
+client := okhttp.NewClient(okhttp.Options{})
+resp, err := client.Get("https://www.baidu.com")
+if err != nil {
+  panic(err)
+}
+defer resp.Body.Close()
+data, _ := io.ReadAll(resp.Body)
+fmt.Println(string(data))
+```
+
+运行示例：
+
+```shell
+go run ./examples/baidu
+```
+
+### Request 与协议判断
+
+```golang
+req, _ := okhttp.NewRequest("GET", "https://example.com", nil)
+resp, _ := client.Do(req)
+defer resp.Body.Close()
+fmt.Println(req.FinalProto(), req.IsHTTP2())
+```
+
+### 流式请求 Body
+
+```golang
+req, _ := okhttp.NewRequestReader("POST", url, reader)
+req.Header.Set("Content-Type", "application/json")
+resp, _ := client.Do(req)
+```
+
+### 自动解压 / 压缩请求 Body
+
+- 默认会自动加 `Accept-Encoding: gzip, deflate, br, zstd` 并透明解压响应。
+- 如需禁用，设置 `Accept-Encoding: identity`。
+
+```golang
+req, _ := okhttp.NewRequestGzip("POST", url, []byte("payload"))
+resp, _ := client.Do(req)
+```
+
+### HTTP/2 与 h2c
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  TLSConfig: &tls.Config{InsecureSkipVerify: true},
+  EnableH2C: true, // http 明文 h2c prior knowledge
+})
+```
+
+HTTP/2 会进行多路复用；当 TLS 证书满足条件且目标共享 IP 时可进行连接合并（coalescing）。
+
+### 代理
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  ProxyURL: "http://user:pass@127.0.0.1:8080",
+})
+```
+
+### 自定义 DNS
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  Resolver: okhttp.IPv4OnlyResolver{}, // 或自定义 resolver
+})
+```
+
+### 缓存（内存/磁盘）
+
+```golang
+cache := okhttp.NewMemoryCache(100)
+client := okhttp.NewClient(okhttp.Options{Cache: cache})
+```
+
+磁盘缓存：
+
+```golang
+cache, _ := okhttp.NewDiskCache("cache-dir")
+client := okhttp.NewClient(okhttp.Options{Cache: cache})
+```
+
+缓存支持 ETag/If-Modified-Since、Vary、max-age、max-stale、min-fresh、only-if-cached、stale-if-error 等语义。
+
+### 事件监控（EventListener）
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  EventListenerFactory: func(req *okhttp.Request) okhttp.EventListener {
+    return myListener{}
+  },
+})
+```
+
+### 重试/重定向
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  Retry: okhttp.RetryConfig{MaxRetries: 3},
+  Redirect: okhttp.RedirectConfig{MaxRedirects: 5},
+})
+```
+
+### 认证（401/407 Follow-up）
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  Authenticator: myAuth,
+  ProxyAuthenticator: myProxyAuth,
+})
+```
+
+### TLS 安全（证书 Pinning / HostnameVerifier）
+
+```golang
+pinner, _ := okhttp.NewCertificatePinner(map[string][]string{
+  "example.com": {"sha256/...."},
+})
+client := okhttp.NewClient(okhttp.Options{
+  TLSConfig: &tls.Config{},
+  CertificatePinner: pinner,
+  HostnameVerifier: myVerifier,
+})
+```
+
+### 连接池与超时
+
+```golang
+client := okhttp.NewClient(okhttp.Options{
+  Timeout: 30 * time.Second,
+  ConnPool: okhttp.ConnPoolConfig{
+    MaxIdleConns: 100,
+    MaxIdleConnsPerHost: 10,
+    IdleConnTimeout: 90 * time.Second,
+    DialTimeout: 10 * time.Second,
+  },
+})
+```
+
+主动关闭空闲连接：
+
+```golang
+client.CloseIdleConnections()
+```
+
 ## 0.6.2 update
 
 已在复用 pooledConn 前做健康检查：如果 socket 已关闭或出现错误，就不会复用而是新建连接。
@@ -342,4 +496,3 @@ go run ./examples/baidu
 - 逻辑拦截器/缓存：retry_redirect.go, cache.go
 - 示例：examples/baidu/main.go
 - 测试：client_test.go
-

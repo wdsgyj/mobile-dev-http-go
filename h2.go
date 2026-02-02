@@ -3,13 +3,14 @@ package okhttp
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -23,10 +24,18 @@ type h2Client struct {
 	streams   map[uint32]*h2Stream
 	nextID    uint32
 	dec       *hpack.Decoder
+	winMu     sync.Mutex
+	winCond   *sync.Cond
+	connSend  int32
+	initSend  int32
+	maxFrame  int
 	closed    chan struct{}
 	closeOnce sync.Once
 	pool      *h2Pool
-	poolKey   string
+	addr      Address
+	route     Route
+	tlsState  *tls.ConnectionState
+	useTLS    bool
 }
 
 type h2Stream struct {
@@ -41,6 +50,7 @@ type h2Stream struct {
 	doneOnce   sync.Once
 	errMu      sync.Mutex
 	err        error
+	sendWindow int32
 }
 
 type h2StreamBody struct {
@@ -50,17 +60,24 @@ type h2StreamBody struct {
 	closed bool
 }
 
-func newH2Client(conn net.Conn, pool *h2Pool, key string) (*h2Client, error) {
+func newH2Client(conn net.Conn, pool *h2Pool, route Route, state *tls.ConnectionState, useTLS bool) (*h2Client, error) {
 	c := &h2Client{
-		conn:    conn,
-		fr:      http2.NewFramer(conn, conn),
-		streams: make(map[uint32]*h2Stream),
-		nextID:  1,
-		dec:     hpack.NewDecoder(4096, nil),
-		closed:  make(chan struct{}),
-		pool:    pool,
-		poolKey: key,
+		conn:     conn,
+		fr:       http2.NewFramer(conn, conn),
+		streams:  make(map[uint32]*h2Stream),
+		nextID:   1,
+		dec:      hpack.NewDecoder(4096, nil),
+		closed:   make(chan struct{}),
+		pool:     pool,
+		addr:     route.Addr,
+		route:    route,
+		tlsState: state,
+		useTLS:   useTLS,
+		connSend: 65535,
+		initSend: 65535,
+		maxFrame: 16384,
 	}
+	c.winCond = sync.NewCond(&c.winMu)
 	if _, err := conn.Write([]byte(http2.ClientPreface)); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -94,6 +111,11 @@ func (c *h2Client) closeWithError(err error) {
 	c.closeOnce.Do(func() {
 		close(c.closed)
 		_ = c.conn.Close()
+		c.winMu.Lock()
+		if c.winCond != nil {
+			c.winCond.Broadcast()
+		}
+		c.winMu.Unlock()
 		c.streamsMu.Lock()
 		for _, st := range c.streams {
 			st.setError(err)
@@ -101,10 +123,39 @@ func (c *h2Client) closeWithError(err error) {
 		}
 		c.streams = nil
 		c.streamsMu.Unlock()
-		if c.pool != nil && c.poolKey != "" {
-			c.pool.remove(c.poolKey)
+		if c.pool != nil {
+			c.pool.remove(c)
 		}
 	})
+}
+
+func (c *h2Client) isEligible(client *Client, addr Address, routes []Route) bool {
+	if c == nil {
+		return false
+	}
+	if c.useTLS != (addr.Scheme == "https") {
+		return false
+	}
+	if !sameProxyURL(c.route.ProxyURL, addr.ProxyURL) {
+		return false
+	}
+	// No coalescing for h2c or proxied connections.
+	if !c.useTLS || c.route.ProxyURL != nil {
+		return addr.Host == c.addr.Host && addr.Port == c.addr.Port
+	}
+	if addr.Host == c.addr.Host && addr.Port == c.addr.Port {
+		return true
+	}
+	if !routeIPMatches(routes, c.route.IP) {
+		return false
+	}
+	if c.tlsState == nil || client == nil {
+		return false
+	}
+	if err := client.verifyCoalesced(addr.Host, c.tlsState); err != nil {
+		return false
+	}
+	return true
 }
 
 func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, error) {
@@ -117,6 +168,7 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 	endStream := req.Body == nil
 	req.setFinalProto("HTTP/2.0")
 	listener.RequestHeadersStart(req)
+	sentAt := time.Now()
 	if err := c.writeHeaders(req, st.id, endStream); err != nil {
 		c.removeStream(st.id)
 		return nil, err
@@ -124,7 +176,7 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 	listener.RequestHeadersEnd(req)
 	if req.Body != nil {
 		listener.RequestBodyStart(req)
-		written, err := c.writeBody(req.Body, st.id)
+		written, err := c.writeBody(ctx, req.Body, st)
 		listener.RequestBodyEnd(req, written, err)
 		if err != nil {
 			c.removeStream(st.id)
@@ -151,6 +203,8 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 		Proto:      "HTTP/2.0",
 		Header:     st.headers,
 		Request:    req,
+		SentAt:     sentAt,
+		ReceivedAt: time.Now(),
 	}
 	listener.ResponseHeadersEnd(req, resp)
 	if cl := resp.HeaderGet("Content-Length"); cl != "" {
@@ -165,14 +219,18 @@ func (c *h2Client) roundTrip(ctx context.Context, req *Request) (*Response, erro
 }
 
 func (c *h2Client) newStream() *h2Stream {
+	c.winMu.Lock()
+	initWin := c.initSend
+	c.winMu.Unlock()
 	c.streamsMu.Lock()
 	id := c.nextID
 	c.nextID += 2
 	st := &h2Stream{
-		id:       id,
-		headerCh: make(chan struct{}),
-		dataCh:   make(chan []byte, 8),
-		doneCh:   make(chan struct{}),
+		id:         id,
+		headerCh:   make(chan struct{}),
+		dataCh:     make(chan []byte, 8),
+		doneCh:     make(chan struct{}),
+		sendWindow: initWin,
 	}
 	c.streams[id] = st
 	c.streamsMu.Unlock()
@@ -239,32 +297,85 @@ func (c *h2Client) writeHeaders(req *Request, streamID uint32, endStream bool) e
 	return err
 }
 
-func (c *h2Client) writeBody(body io.ReadCloser, streamID uint32) (int64, error) {
+func (c *h2Client) writeBody(ctx context.Context, body io.ReadCloser, st *h2Stream) (int64, error) {
 	defer func() {
 		_ = body.Close()
 	}()
-	buf := make([]byte, 16*1024)
+	if st == nil {
+		return 0, errors.New("nil stream")
+	}
+	buf := make([]byte, 32*1024)
 	var written int64
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
-			written += int64(n)
-			c.writeMu.Lock()
-			werr := c.fr.WriteData(streamID, false, buf[:n])
-			c.writeMu.Unlock()
-			if werr != nil {
-				return written, werr
+			data := buf[:n]
+			for len(data) > 0 {
+				chunk, werr := c.takeSendWindow(ctx, st, len(data))
+				if werr != nil {
+					return written, werr
+				}
+				part := data[:chunk]
+				c.writeMu.Lock()
+				werr = c.fr.WriteData(st.id, false, part)
+				c.writeMu.Unlock()
+				if werr != nil {
+					return written, werr
+				}
+				written += int64(len(part))
+				data = data[len(part):]
 			}
 		}
 		if err == io.EOF {
 			c.writeMu.Lock()
-			werr := c.fr.WriteData(streamID, true, nil)
+			werr := c.fr.WriteData(st.id, true, nil)
 			c.writeMu.Unlock()
 			return written, werr
 		}
 		if err != nil {
 			return written, err
 		}
+	}
+}
+
+func (c *h2Client) takeSendWindow(ctx context.Context, st *h2Stream, want int) (int, error) {
+	for {
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			default:
+			}
+		}
+		c.winMu.Lock()
+		for c.connSend <= 0 || st.sendWindow <= 0 {
+			c.winCond.Wait()
+			if ctx != nil {
+				select {
+				case <-ctx.Done():
+					c.winMu.Unlock()
+					return 0, ctx.Err()
+				default:
+				}
+			}
+		}
+		max := want
+		if c.maxFrame > 0 && max > c.maxFrame {
+			max = c.maxFrame
+		}
+		if max > int(c.connSend) {
+			max = int(c.connSend)
+		}
+		if max > int(st.sendWindow) {
+			max = int(st.sendWindow)
+		}
+		if max > 0 {
+			c.connSend -= int32(max)
+			st.sendWindow -= int32(max)
+			c.winMu.Unlock()
+			return max, nil
+		}
+		c.winMu.Unlock()
 	}
 }
 
@@ -281,11 +392,7 @@ func (c *h2Client) readLoop() {
 		case *http2.DataFrame:
 			c.handleDataFrame(f)
 		case *http2.SettingsFrame:
-			if !f.IsAck() {
-				c.writeMu.Lock()
-				_ = c.fr.WriteSettingsAck()
-				c.writeMu.Unlock()
-			}
+			c.handleSettingsFrame(f)
 		case *http2.RSTStreamFrame:
 			st := c.getStream(f.StreamID)
 			if st != nil {
@@ -303,9 +410,91 @@ func (c *h2Client) readLoop() {
 				c.writeMu.Unlock()
 			}
 		case *http2.WindowUpdateFrame:
-			// ignore
+			c.handleWindowUpdateFrame(f)
 		}
 	}
+}
+
+func (c *h2Client) handleSettingsFrame(f *http2.SettingsFrame) {
+	if f == nil {
+		return
+	}
+	if f.IsAck() {
+		return
+	}
+	var delta int32
+	var maxFrame int
+	f.ForeachSetting(func(s http2.Setting) error {
+		switch s.ID {
+		case http2.SettingInitialWindowSize:
+			if s.Val > 2147483647 {
+				s.Val = 2147483647
+			}
+			c.winMu.Lock()
+			newVal := int32(s.Val)
+			delta = newVal - c.initSend
+			c.initSend = newVal
+			c.winMu.Unlock()
+		case http2.SettingMaxFrameSize:
+			if s.Val >= 16384 && s.Val <= 16777215 {
+				maxFrame = int(s.Val)
+			}
+		}
+		return nil
+	})
+	if delta != 0 {
+		c.streamsMu.Lock()
+		streams := make([]*h2Stream, 0, len(c.streams))
+		for _, st := range c.streams {
+			streams = append(streams, st)
+		}
+		c.streamsMu.Unlock()
+		c.winMu.Lock()
+		for _, st := range streams {
+			st.sendWindow += delta
+		}
+		c.winCond.Broadcast()
+		c.winMu.Unlock()
+	}
+	if maxFrame > 0 {
+		c.winMu.Lock()
+		c.maxFrame = maxFrame
+		c.winMu.Unlock()
+	}
+	c.writeMu.Lock()
+	_ = c.fr.WriteSettingsAck()
+	c.writeMu.Unlock()
+}
+
+func (c *h2Client) handleWindowUpdateFrame(f *http2.WindowUpdateFrame) {
+	if f == nil {
+		return
+	}
+	inc := int32(f.Increment)
+	if inc <= 0 {
+		return
+	}
+	if f.StreamID == 0 {
+		c.winMu.Lock()
+		c.connSend += inc
+		if c.connSend < 0 {
+			c.connSend = 0
+		}
+		c.winCond.Broadcast()
+		c.winMu.Unlock()
+		return
+	}
+	st := c.getStream(f.StreamID)
+	if st == nil {
+		return
+	}
+	c.winMu.Lock()
+	st.sendWindow += inc
+	if st.sendWindow < 0 {
+		st.sendWindow = 0
+	}
+	c.winCond.Broadcast()
+	c.winMu.Unlock()
 }
 
 func (c *h2Client) handleHeadersFrame(f *http2.HeadersFrame) {
@@ -501,15 +690,17 @@ func statusText(code int) string {
 	}
 }
 
-func h2PoolKey(useTLS bool, addr string, proxyURL *url.URL) string {
-	if useTLS {
-		if proxyURL != nil {
-			return "h2://proxy=" + proxyURL.Host + "|" + addr
+func routeIPMatches(routes []Route, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, r := range routes {
+		if r.IP == nil {
+			continue
 		}
-		return "h2://" + addr
+		if ip.Equal(r.IP) {
+			return true
+		}
 	}
-	if proxyURL != nil {
-		return "h2c://proxy=" + proxyURL.Host + "|" + addr
-	}
-	return "h2c://" + addr
+	return false
 }

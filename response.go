@@ -1,6 +1,9 @@
 package okhttp
 
-import "io"
+import (
+	"io"
+	"time"
+)
 
 // Response represents an HTTP response.
 type Response struct {
@@ -11,6 +14,8 @@ type Response struct {
 	Body          io.ReadCloser
 	ContentLength int64
 	Request       *Request
+	SentAt        time.Time
+	ReceivedAt    time.Time
 }
 
 func (r *Response) HeaderValues(key string) []string {

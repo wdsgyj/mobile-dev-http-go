@@ -1,50 +1,71 @@
 package okhttp
 
-import "sync"
+import (
+	"net"
+	"sync"
+)
 
 type h2Pool struct {
 	mu    sync.Mutex
-	conns map[string]*h2Client
+	conns []*h2Client
 }
 
 func newH2Pool() *h2Pool {
-	return &h2Pool{conns: make(map[string]*h2Client)}
+	return &h2Pool{}
 }
 
-func (p *h2Pool) get(key string) *h2Client {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	hc := p.conns[key]
-	if hc == nil {
-		return nil
-	}
-	if hc.isClosed() {
-		delete(p.conns, key)
-		return nil
-	}
-	return hc
-}
-
-func (p *h2Pool) put(key string, hc *h2Client) {
+func (p *h2Pool) add(hc *h2Client) {
 	if hc == nil {
 		return
 	}
 	p.mu.Lock()
-	p.conns[key] = hc
+	p.conns = append(p.conns, hc)
 	p.mu.Unlock()
 }
 
-func (p *h2Pool) remove(key string) {
+func (p *h2Pool) remove(hc *h2Client) {
+	if hc == nil {
+		return
+	}
 	p.mu.Lock()
-	delete(p.conns, key)
+	defer p.mu.Unlock()
+	for i, c := range p.conns {
+		if c == hc {
+			p.conns = append(p.conns[:i], p.conns[i+1:]...)
+			break
+		}
+	}
+}
+
+func (p *h2Pool) getEligible(c *Client, addr Address, routes []Route) *h2Client {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	conns := append([]*h2Client(nil), p.conns...)
 	p.mu.Unlock()
+	for _, hc := range conns {
+		if hc == nil || hc.isClosed() {
+			continue
+		}
+		if hc.isEligible(c, addr, routes) {
+			return hc
+		}
+	}
+	return nil
 }
 
 func (p *h2Pool) closeAll() {
-	p.mu.Lock()
-	for _, hc := range p.conns {
-		hc.closeWithError(nil)
+	if p == nil {
+		return
 	}
-	p.conns = make(map[string]*h2Client)
+	p.mu.Lock()
+	conns := append([]*h2Client(nil), p.conns...)
+	p.conns = nil
 	p.mu.Unlock()
+	for _, hc := range conns {
+		if hc != nil {
+			hc.closeWithError(net.ErrClosed)
+		}
+	}
 }

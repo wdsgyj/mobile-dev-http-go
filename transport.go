@@ -42,48 +42,49 @@ func (c *Client) roundTrip(ctx context.Context, req *Request) (*Response, error)
 		}
 	}
 
+	routes, err := c.selectRoutes(ctx, req, addr, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+
 	if useTLS {
-		h2key := h2PoolKey(true, addr, proxyURL)
-		if hc := c.h2pool.get(h2key); hc != nil {
+		if hc := c.h2pool.getEligible(c, addr, routes); hc != nil {
 			return hc.roundTrip(ctx, req)
 		}
 	} else if c.enableH2C && proxyURL == nil {
-		h2key := h2PoolKey(false, addr, proxyURL)
-		if hc := c.h2pool.get(h2key); hc != nil {
+		if hc := c.h2pool.getEligible(c, addr, routes); hc != nil {
 			return hc.roundTrip(ctx, req)
 		}
-		conn, _, err := c.dialConn(ctx, addr, false, proxyURL, req)
+		conn, _, _, route, err := c.dialConn(ctx, routes, false, req)
 		if err != nil {
 			return nil, err
 		}
-		hc, err := newH2Client(conn, c.h2pool, h2key)
+		hc, err := newH2Client(conn, c.h2pool, route, nil, false)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
-		c.h2pool.put(h2key, hc)
+		c.h2pool.add(hc)
 		return hc.roundTrip(ctx, req)
 	}
 
-	key := poolKey(useTLS, addr, proxyURL)
-	pc := c.pool.get(key)
+	key := addr.key()
+	pc := c.pool.get(key, routes)
 	if pc == nil {
-		conn, proto, err := c.dialConn(ctx, addr, useTLS, proxyURL, req)
+		conn, proto, state, route, err := c.dialConn(ctx, routes, useTLS, req)
 		if err != nil {
 			return nil, err
 		}
 		if useTLS && proto == "h2" {
-			h2key := h2PoolKey(true, addr, proxyURL)
-			hc, err := newH2Client(conn, c.h2pool, h2key)
+			hc, err := newH2Client(conn, c.h2pool, route, state, true)
 			if err != nil {
 				_ = conn.Close()
 				return nil, err
 			}
-			c.h2pool.put(h2key, hc)
+			c.h2pool.add(hc)
 			return hc.roundTrip(ctx, req)
 		}
-		pc = newPooledConn(conn, proto)
-		pc.key = key
+		pc = newPooledConn(conn, proto, route, key)
 	}
 
 	resp, err := c.writeRead(ctx, pc, req, hostHeader, absoluteForm)
@@ -94,85 +95,80 @@ func (c *Client) roundTrip(ctx context.Context, req *Request) (*Response, error)
 	return resp, nil
 }
 
-func (c *Client) dialConn(ctx context.Context, addr string, useTLS bool, proxyURL *url.URL, req *Request) (net.Conn, string, error) {
+func (c *Client) dialConn(ctx context.Context, routes []Route, useTLS bool, req *Request) (net.Conn, string, *tls.ConnectionState, Route, error) {
 	dialer := &net.Dialer{
 		Timeout:   c.cfg.DialTimeout,
 		KeepAlive: c.cfg.KeepAlive,
 	}
-	var conn net.Conn
-	var err error
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, "", err
+	var lastErr error
+	if len(routes) == 0 {
+		return nil, "", nil, Route{}, errors.New("no routes")
 	}
 	listener := listenerFrom(req)
-	if isIPLiteral(host) {
+	for _, route := range routes {
 		network := "tcp"
-		addr := net.JoinHostPort(host, port)
+		addr := route.SocketAddr
 		listener.ConnectStart(req, network, addr)
-		conn, err = dialer.DialContext(ctx, network, addr)
+		conn, err := dialer.DialContext(ctx, network, addr)
 		listener.ConnectEnd(req, network, addr, err)
-	} else {
-		ips, err := c.lookupIPAddr(ctx, req, host)
 		if err != nil {
-			return nil, "", err
-		}
-		var lastErr error
-		for _, ip := range ips {
-			network := "tcp"
-			addr := net.JoinHostPort(ip.IP.String(), port)
-			listener.ConnectStart(req, network, addr)
-			conn, err = dialer.DialContext(ctx, network, addr)
-			listener.ConnectEnd(req, network, addr, err)
-			if err == nil {
-				break
+			if c.routeDB != nil {
+				c.routeDB.failedRoute(route)
 			}
 			lastErr = err
+			continue
 		}
-		if conn == nil {
-			if lastErr == nil {
-				lastErr = errors.New("dns lookup returned no addresses")
+
+		if route.ProxyURL != nil && useTLS {
+			if err := connectProxy(ctx, conn, req, route.ProxyURL); err != nil {
+				_ = conn.Close()
+				if c.routeDB != nil {
+					c.routeDB.failedRoute(route)
+				}
+				lastErr = err
+				continue
 			}
-			return nil, "", lastErr
 		}
-	}
-	if err != nil {
-		return nil, "", err
-	}
 
-	if proxyURL != nil && useTLS {
-		if err := connectProxy(ctx, conn, req, proxyURL); err != nil {
-			_ = conn.Close()
-			return nil, "", err
+		proto := ""
+		var state *tls.ConnectionState
+		if useTLS {
+			var tconn net.Conn
+			serverName := route.Addr.Host
+			if req != nil && req.Host != "" {
+				serverName = hostOnly(req.Host)
+			}
+			var err error
+			tconn, proto, state, err = c.wrapTLS(ctx, conn, serverName, req)
+			if err != nil {
+				_ = conn.Close()
+				if c.routeDB != nil {
+					c.routeDB.failedRoute(route)
+				}
+				lastErr = err
+				continue
+			}
+			conn = tconn
 		}
+		if c.routeDB != nil {
+			c.routeDB.connected(route)
+		}
+		return conn, proto, state, route, nil
 	}
-
-	proto := ""
-	if useTLS {
-		var tconn net.Conn
-		serverName := hostOnly(addr)
-		if proxyURL != nil && req != nil && req.URL != nil {
-			serverName = hostOnly(req.URL.Host)
-		}
-		tconn, proto, err = c.wrapTLS(ctx, conn, serverName, req)
-		if err != nil {
-			_ = conn.Close()
-			return nil, "", err
-		}
-		conn = tconn
+	if lastErr == nil {
+		lastErr = errors.New("all routes failed")
 	}
-
-	return conn, proto, nil
+	return nil, "", nil, Route{}, lastErr
 }
 
-func newPooledConn(conn net.Conn, proto string) *pooledConn {
-	pc := &pooledConn{conn: conn, proto: proto}
+func newPooledConn(conn net.Conn, proto string, route Route, key string) *pooledConn {
+	pc := &pooledConn{conn: conn, proto: proto, route: route, key: key}
 	pc.br = bufio.NewReader(conn)
 	pc.bw = bufio.NewWriter(conn)
 	return pc
 }
 
-func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string, req *Request) (net.Conn, string, error) {
+func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string, req *Request) (net.Conn, string, *tls.ConnectionState, error) {
 	host := serverName
 	cfg := &tls.Config{}
 	if c.tlsConfig != nil {
@@ -195,12 +191,16 @@ func (c *Client) wrapTLS(ctx context.Context, conn net.Conn, serverName string, 
 	}
 	if err := tlsConn.Handshake(); err != nil {
 		listener.SecureConnectEnd(req, nil, err)
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	state := tlsConn.ConnectionState()
+	if err := c.verifyTLS(host, &state); err != nil {
+		listener.SecureConnectEnd(req, &state, err)
+		return nil, "", nil, err
+	}
 	listener.SecureConnectEnd(req, &state, nil)
-	return tlsConn, state.NegotiatedProtocol, nil
+	return tlsConn, state.NegotiatedProtocol, &state, nil
 }
 
 func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, hostHeader string, absoluteForm bool) (*Response, error) {
@@ -211,6 +211,7 @@ func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, ho
 
 	listener := listenerFrom(req)
 	req.setFinalProto("HTTP/1.1")
+	sentAt := time.Now()
 	if err := writeRequest(pc.bw, req, hostHeader, absoluteForm, listener); err != nil {
 		return nil, err
 	}
@@ -222,6 +223,8 @@ func (c *Client) writeRead(ctx context.Context, pc *pooledConn, req *Request, ho
 	if err != nil {
 		return nil, err
 	}
+	resp.SentAt = sentAt
+	resp.ReceivedAt = time.Now()
 	resp.Body = newEventBody(bodyReader, req, listener)
 	resp.Body = &responseBody{
 		r:    resp.Body,
@@ -495,50 +498,44 @@ func canKeepAlive(headers Header, proto string, bodyRead bool) bool {
 	return true
 }
 
-func requestAddress(req *Request, proxyURL *url.URL) (addr string, useTLS bool, hostHeader string, absoluteForm bool, err error) {
+func requestAddress(req *Request, proxyURL *url.URL) (addr Address, useTLS bool, hostHeader string, absoluteForm bool, err error) {
 	if req.URL == nil {
-		return "", false, "", false, errors.New("nil url")
+		return Address{}, false, "", false, errors.New("nil url")
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
 	switch scheme {
 	case "http", "":
 		useTLS = false
+		scheme = "http"
 	case "https":
 		useTLS = true
 	default:
-		return "", false, "", false, fmt.Errorf("unsupported scheme: %s", scheme)
+		return Address{}, false, "", false, fmt.Errorf("unsupported scheme: %s", scheme)
 	}
 	host := req.URL.Host
 	if host == "" {
-		return "", false, "", false, errors.New("missing host")
+		return Address{}, false, "", false, errors.New("missing host")
 	}
 	port := ""
-	if h, p, e := net.SplitHostPort(host); e == nil {
-		host = h
-		port = p
+	if useTLS {
+		port = "443"
+	} else {
+		port = "80"
 	}
-	if port == "" {
-		if useTLS {
-			port = "443"
-		} else {
-			port = "80"
-		}
+	var err2 error
+	host, port, err2 = splitHostPort(host, port)
+	if err2 != nil {
+		return Address{}, false, "", false, err2
 	}
 
-	if proxyURL != nil {
-		proxyHost := proxyURL.Host
-		if proxyHost == "" {
-			return "", false, "", false, errors.New("proxy missing host")
-		}
-		if !strings.Contains(proxyHost, ":") {
-			proxyHost = net.JoinHostPort(proxyHost, "80")
-		}
-		addr = proxyHost
-		if !useTLS {
-			absoluteForm = true
-		}
-	} else {
-		addr = net.JoinHostPort(host, port)
+	if proxyURL != nil && !useTLS {
+		absoluteForm = true
+	}
+	addr = Address{
+		Scheme:   scheme,
+		Host:     host,
+		Port:     port,
+		ProxyURL: proxyURL,
 	}
 
 	hostHeader = req.URL.Host
@@ -546,17 +543,6 @@ func requestAddress(req *Request, proxyURL *url.URL) (addr string, useTLS bool, 
 		hostHeader = req.Host
 	}
 	return addr, useTLS, hostHeader, absoluteForm, nil
-}
-
-func poolKey(useTLS bool, addr string, proxyURL *url.URL) string {
-	prefix := "tcp://"
-	if useTLS {
-		prefix = "tls://"
-	}
-	if proxyURL != nil {
-		return "proxy://" + proxyURL.Host + "|" + prefix + addr
-	}
-	return prefix + addr
 }
 
 func deadlineFromContext(ctx context.Context, fallback time.Duration) time.Time {

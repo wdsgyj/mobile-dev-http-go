@@ -25,6 +25,12 @@ type Client struct {
 	resolver             DNSResolver
 	userAgent            string
 	eventListenerFactory EventListenerFactory
+	authenticator        Authenticator
+	proxyAuthenticator   Authenticator
+	maxFollowUps         int
+	hostnameVerifier     HostnameVerifier
+	certificatePinner    *CertificatePinner
+	routeDB              *routeDatabase
 }
 
 var ErrNilRequest = errors.New("nil request")

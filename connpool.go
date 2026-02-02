@@ -15,6 +15,7 @@ type pooledConn struct {
 	key      string
 	lastUsed time.Time
 	proto    string
+	route    Route
 }
 
 type connPool struct {
@@ -35,7 +36,7 @@ func newConnPool(cfg ConnPoolConfig) *connPool {
 	}
 }
 
-func (p *connPool) get(key string) *pooledConn {
+func (p *connPool) get(key string, routes []Route) *pooledConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	list := p.conns[key]
@@ -43,23 +44,33 @@ func (p *connPool) get(key string) *pooledConn {
 		return nil
 	}
 	now := time.Now()
-	for len(list) > 0 {
-		idx := len(list) - 1
-		pc := list[idx]
-		list = list[:idx]
-		p.conns[key] = list
-		p.idleTotal--
+	newList := list[:0]
+	var selected *pooledConn
+	for i := len(list) - 1; i >= 0; i-- {
+		pc := list[i]
 		if p.idleConnTimeout > 0 && now.Sub(pc.lastUsed) > p.idleConnTimeout {
 			_ = pc.conn.Close()
+			p.idleTotal--
 			continue
 		}
 		if !isPooledConnHealthy(pc) {
 			_ = pc.conn.Close()
+			p.idleTotal--
 			continue
 		}
-		return pc
+		if selected == nil && routeAllowed(routes, pc.route) {
+			selected = pc
+			p.idleTotal--
+			continue
+		}
+		newList = append(newList, pc)
 	}
-	return nil
+	if len(newList) == 0 {
+		delete(p.conns, key)
+	} else {
+		p.conns[key] = newList
+	}
+	return selected
 }
 
 func (p *connPool) put(pc *pooledConn) {
@@ -118,4 +129,26 @@ func isPooledConnHealthy(pc *pooledConn) bool {
 		return true
 	}
 	return false
+}
+
+func routeAllowed(routes []Route, route Route) bool {
+	if len(routes) == 0 {
+		return true
+	}
+	for _, r := range routes {
+		if sameRoute(r, route) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameRoute(a, b Route) bool {
+	if a.SocketAddr != b.SocketAddr {
+		return false
+	}
+	if !sameProxyURL(a.ProxyURL, b.ProxyURL) {
+		return false
+	}
+	return true
 }

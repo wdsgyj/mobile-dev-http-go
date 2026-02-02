@@ -19,6 +19,11 @@ type Options struct {
 	Resolver             DNSResolver
 	UserAgent            string
 	EventListenerFactory EventListenerFactory
+	Authenticator        Authenticator
+	ProxyAuthenticator   Authenticator
+	MaxFollowUps         int
+	HostnameVerifier     HostnameVerifier
+	CertificatePinner    *CertificatePinner
 }
 
 type ConnPoolConfig struct {
@@ -69,6 +74,9 @@ func (o Options) withDefaults() Options {
 	if out.UserAgent == "" {
 		out.UserAgent = "okhttp-go"
 	}
+	if out.MaxFollowUps == 0 {
+		out.MaxFollowUps = 20
+	}
 	out.ConnPool = out.ConnPool.withDefaults()
 	out.Retry = out.Retry.withDefaults()
 	out.Redirect = out.Redirect.withDefaults()
@@ -98,5 +106,11 @@ func NewClient(opts Options) *Client {
 		resolver:             opts.Resolver,
 		userAgent:            opts.UserAgent,
 		eventListenerFactory: opts.EventListenerFactory,
+		authenticator:        opts.Authenticator,
+		proxyAuthenticator:   opts.ProxyAuthenticator,
+		maxFollowUps:         opts.MaxFollowUps,
+		hostnameVerifier:     opts.HostnameVerifier,
+		certificatePinner:    opts.CertificatePinner,
+		routeDB:              newRouteDatabase(),
 	}
 }

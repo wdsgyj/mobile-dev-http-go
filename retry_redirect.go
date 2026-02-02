@@ -3,6 +3,7 @@ package okhttp
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -95,6 +96,7 @@ func (c *Client) retryRedirectInterceptor() Interceptor {
 		}
 		attempts := 0
 		redirects := 0
+		followUps := 0
 		var via []*Request
 		curReq := req
 		for {
@@ -113,6 +115,37 @@ func (c *Client) retryRedirectInterceptor() Interceptor {
 				continue
 			}
 
+			if resp.StatusCode == 401 && c.authenticator != nil {
+				if followUps >= c.maxFollowUps {
+					return resp, nil
+				}
+				newReq, aerr := c.authenticator.Authenticate(curReq, resp)
+				if aerr != nil {
+					return nil, aerr
+				}
+				if newReq != nil {
+					followUps++
+					drainAndClose(resp.Body)
+					curReq = newReq
+					continue
+				}
+			}
+			if resp.StatusCode == 407 && c.proxyAuthenticator != nil {
+				if followUps >= c.maxFollowUps {
+					return resp, nil
+				}
+				newReq, aerr := c.proxyAuthenticator.Authenticate(curReq, resp)
+				if aerr != nil {
+					return nil, aerr
+				}
+				if newReq != nil {
+					followUps++
+					drainAndClose(resp.Body)
+					curReq = newReq
+					continue
+				}
+			}
+
 			if shouldFollowRedirect(resp, c.redirect) {
 				loc := resp.HeaderGet("Location")
 				if loc == "" {
@@ -123,6 +156,10 @@ func (c *Client) retryRedirectInterceptor() Interceptor {
 					return resp, nil
 				}
 				redirects++
+				followUps++
+				if followUps > c.maxFollowUps {
+					return resp, nil
+				}
 				if redirects > c.redirect.MaxRedirects {
 					return resp, nil
 				}
@@ -245,4 +282,12 @@ func sleepWithContext(ctx context.Context, d time.Duration) {
 	case <-ctx.Done():
 	case <-t.C:
 	}
+}
+
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, rc)
+	_ = rc.Close()
 }
